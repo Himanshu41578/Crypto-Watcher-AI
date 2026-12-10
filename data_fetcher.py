@@ -634,7 +634,8 @@ def fetch_coin_history(
 
     info = catalog[coin_id]
     overview_df, overview_source = fetch_market_overview(force_refresh=force_refresh)
-    overview_row = overview_df[overview_df["coin_id"] == coin_id].iloc[0].to_dict()
+    matched_ov = overview_df[overview_df["coin_id"] == coin_id]
+    overview_row = matched_ov.iloc[0].to_dict() if not matched_ov.empty else {}
 
     cache_key = ("history", coin_id, int(days))
     cached_history = None if force_refresh else _get_cached(cache_key, HISTORY_CACHE_TTL)
@@ -661,18 +662,20 @@ def fetch_coin_history(
                 errors.append(f"{provider_name}: {type(exc).__name__}")
 
     if hist_df is not None:
-        is_overview_live = overview_source.startswith("Live")
+        is_overview_live = overview_source.startswith("Live") and bool(overview_row.get("is_live", False))
+        ov_price = float(overview_row.get("current_price") or 0.0)
+        ov_vol = float(overview_row.get("volume_24h") or 0.0)
         current_price = (
-            float(overview_row["current_price"])
-            if is_overview_live and overview_row["current_price"] > 0
+            ov_price
+            if is_overview_live and ov_price > 0
             else float(hist_df["price"].iloc[-1])
         )
         prev_24h = float(hist_df["price"].iloc[-25]) if len(hist_df) >= 25 else float(hist_df["price"].iloc[0])
         computed_change = ((current_price - prev_24h) / prev_24h) * 100.0 if prev_24h else 0.0
-        change_24h = float(overview_row["change_24h"]) if is_overview_live else computed_change
+        change_24h = float(overview_row.get("change_24h") or 0.0) if is_overview_live else computed_change
         volume_24h = (
-            float(overview_row["volume_24h"])
-            if is_overview_live and overview_row["volume_24h"] > 0
+            ov_vol
+            if is_overview_live and ov_vol > 0
             else float(hist_df["volume"].tail(24).sum())
         )
 

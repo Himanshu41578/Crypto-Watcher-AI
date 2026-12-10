@@ -689,8 +689,10 @@ def send_instant_watchlist_summary(user: dict[str, Any]) -> tuple[bool, str]:
             ch24 = float(meta["change_24h"])
             last1h = float(analyzed_df["return_pct"].iloc[-1])
             peak = float(stats["recent_peak_anomaly_score"])
-            if abs(ch24) >= threshold or abs(last1h) >= threshold * 0.6 or peak >= 78:
-                spike_flag = "🚀 SPIKE" if (ch24 >= 0 or last1h >= 0) else "🔻 DROP"
+            is_1h_burst = abs(last1h) >= threshold * 0.6
+            if abs(ch24) >= threshold or is_1h_burst or peak >= 78:
+                is_up = (last1h >= 0) if is_1h_burst else (ch24 >= 0)
+                spike_flag = "🚀 SPIKE" if is_up else "🔻 DROP"
             else:
                 spike_flag = "✅ Calm"
 
