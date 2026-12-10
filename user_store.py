@@ -732,8 +732,11 @@ def send_instant_watchlist_summary(user: dict[str, Any]) -> tuple[bool, str]:
             )
             resp.raise_for_status()
             sent_real = True
-            if user.get("username") and not user.get("telegram_chat_id"):
-                update_user_preferences(str(user["username"]), {"telegram_chat_id": chat_id})
+            if user.get("username"):
+                prefs_up: dict[str, Any] = {"last_2h_digest_ts": time.time()}
+                if not user.get("telegram_chat_id"):
+                    prefs_up["telegram_chat_id"] = chat_id
+                update_user_preferences(str(user["username"]), prefs_up)
         except Exception:
             pass
 

@@ -46,6 +46,7 @@ DRASTIC_24H_PCT = 5.0      # ±5.0% major 24h price swing
 MAX_SANE_BURST_PCT = 35.0  # Ignore impossible single-tick API-provider glitches
 ALERT_COOLDOWN_SEC = 5400  # 1.5-hour cooldown per coin (within 1-2h limit)
 PREDICT_COOLDOWN_SEC = 10800  # 3-hour cooldown per user for manual Pro /predict
+WATCHLIST_DIGEST_INTERVAL_SEC = 7200  # Scheduled selected-coins update every 2 hours
 
 START_REPLY_TEXT = (
     "Hi, Welcome to my Bot, after signing in you can use /track anytime to get updates!"
@@ -384,6 +385,95 @@ def _check_drastic_moves_and_broadcast(
         pass
 
 
+def _send_2h_watchlist_digests(bot_token: str) -> None:
+    """Notify each logged-in user about ONLY their selected watchlist coins every 2 hours."""
+    try:
+        now_ts = time.time()
+        with _ALERT_LOCK:
+            logged_in = get_logged_in_users()
+            sent_users = 0
+
+            for user in logged_in:
+                if not user.get("auto_alerts_enabled", True):
+                    continue
+                chat_id = user.get("telegram_chat_id")
+                uname = str(user.get("username") or "").strip().lower()
+                if chat_id is None or not uname:
+                    continue
+
+                # Baseline from last_2h_digest_ts (or last_login_ts so brand-new logins wait 2h after login summary)
+                last_digest = float(user.get("last_2h_digest_ts") or user.get("last_login_ts") or 0.0)
+                if last_digest == 0.0:
+                    update_user_preferences(uname, {"last_2h_digest_ts": now_ts})
+                    continue
+                if (now_ts - last_digest) < WATCHLIST_DIGEST_INTERVAL_SEC:
+                    continue
+
+                if user.get("custom_coins"):
+                    sync_custom_coins(user["custom_coins"])
+                catalog = get_active_catalog()
+                max_coins = get_user_watch_limit(user)
+                watched = [c for c in user.get("watched_coins", []) if c in catalog][:max_coins]
+                if not watched:
+                    continue
+
+                thresh = float(user.get("spike_threshold_pct", 3.0))
+                is_pro = bool(user.get("is_pro"))
+
+                def _digest_row(cid: str) -> str | None:
+                    try:
+                        df, meta = fetch_coin_history(cid, days=7)
+                        if not str(meta.get("source", "")).startswith("Live"):
+                            return None
+                        an, st_dict = analyze_market_data(df)
+                        ch24 = float(meta["change_24h"])
+                        l1h = float(an["return_pct"].iloc[-1])
+                        peak = float(st_dict["recent_peak_anomaly_score"])
+                        is_1h = abs(l1h) >= thresh * 0.6
+                        if abs(ch24) >= thresh or is_1h or peak >= 78:
+                            is_up = (l1h >= 0) if is_1h else (ch24 >= 0)
+                            tag = "🚀 SPIKE" if is_up else "🔻 DROP"
+                        else:
+                            tag = "✅ Calm"
+                        row_line = (
+                            f"• {meta['symbol']}: {_fmt_price(float(meta['current_price']))} "
+                            f"({ch24:+.2f}% 24h | {l1h:+.2f}% 1h) {tag}"
+                        )
+                        if is_pro:
+                            fc2 = forecast_short_horizon(an, st_dict)[1]
+                            row_line += f"\n   🔮 2h: {fc2['headline']} ({fc2['confidence']}%)"
+                        return row_line
+                    except Exception:
+                        return None
+
+                with ThreadPoolExecutor(max_workers=min(6, len(watched))) as pool:
+                    rows = [r for r in pool.map(_digest_row, watched) if r]
+
+                if not rows:
+                    continue
+
+                msg = "\n".join(
+                    [
+                        f"⏰ 2-HOUR WATCHLIST UPDATE ({user['display_name']})",
+                        f"Your selected coins ({len(rows)}/{max_coins} max):",
+                        "",
+                        *rows,
+                        "",
+                        "Send /track anytime for instant prices"
+                        + (" or /predict for Pro forecasts." if is_pro else "."),
+                        "Educational tracker only — not financial advice.",
+                    ]
+                )
+                if _send_message(bot_token, int(chat_id), msg):
+                    update_user_preferences(uname, {"last_2h_digest_ts": now_ts})
+                    sent_users += 1
+
+        if sent_users:
+            _set_status(f"Sent 2-hour scheduled watchlist update to {sent_users} user(s)")
+    except Exception:
+        pass
+
+
 def _poll_loop() -> None:
     """Continuously poll Telegram updates for /start, /track, and monitor drastic price moves."""
     offset: int | None = None
@@ -391,6 +481,7 @@ def _poll_loop() -> None:
     prev_prices: dict[str, float] = {}
     cooldowns: dict[str, float] = {}
     last_drastic_check = 0.0
+    last_digest_check = 0.0
 
     while True:
         load_dotenv(override=True)
@@ -474,6 +565,14 @@ def _poll_loop() -> None:
             threading.Thread(
                 target=_check_drastic_moves_and_broadcast,
                 args=(bot_token, prev_prices, cooldowns),
+                daemon=True,
+            ).start()
+
+        if time.time() - last_digest_check >= 60.0:
+            last_digest_check = time.time()
+            threading.Thread(
+                target=_send_2h_watchlist_digests,
+                args=(bot_token,),
                 daemon=True,
             ).start()
 
