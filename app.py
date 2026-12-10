@@ -76,6 +76,7 @@ from user_store import (
     TELEGRAM_BOT_URL,
     TELEGRAM_BOT_USERNAME,
     add_custom_coin_to_user,
+    clear_active_local_session,
     evaluate_watched_coin_alerts,
     generate_and_send_telegram_code,
     get_active_local_session,
@@ -547,6 +548,18 @@ def _render_telemetry_strip(
     )
 
 
+def _is_loopback_request() -> bool:
+    """Allow local disk session restore ONLY on single-user localhost, never on public/cloud hosts."""
+    try:
+        if os.getenv("STREAMLIT_SHARING_MODE") or os.getenv("STREAMLIT_RUNTIME_ENV"):
+            return False
+        host = str(st.context.headers.get("host", "")).strip().lower()
+        hostname = host.split(":")[0]
+        return hostname in {"localhost", "127.0.0.1"}
+    except Exception:
+        return False
+
+
 def _sync_cloud_secrets() -> None:
     """Copy top-level Streamlit Cloud secrets into os.environ when deployed without a .env file."""
     try:
@@ -695,21 +708,23 @@ def _render_auth_page() -> None:
                     st.success(pending_otp["delivery_note"])
                 else:
                     st.warning(pending_otp["delivery_note"])
-                    st.markdown(
-                        f"<div class='tg-shell' style='margin:8px 0 12px 0;'>"
-                        f"  <div class='tg-topbar'>"
-                        f"    <div class='tg-bot-id'><span class='tg-avatar'>AI</span>"
-                        f"    <span class='tg-bot-name'>{html.escape(TELEGRAM_BOT_USERNAME)} → {html.escape(pending_otp['telegram_username'])}</span></div>"
-                        f"    <span style='font-size:0.72rem; color:#2DD4BF;'>LOGIN OTP</span>"
-                        f"  </div>"
-                        f"  <div class='tg-bubble'>"
-                        f"    <b>🔐 Telegram Login Verification</b>\n\n"
-                        f"    Your 6-digit login code is: <b style='font-size:1.15rem; color:#FFFFFF; letter-spacing:2px;'>{html.escape(pending_otp['code'])}</b>\n"
-                        f"    Expires in 5 minutes."
-                        f"  </div>"
-                        f"</div>",
-                        unsafe_allow_html=True,
-                    )
+                    has_bot_token = bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip())
+                    if not has_bot_token:
+                        st.markdown(
+                            f"<div class='tg-shell' style='margin:8px 0 12px 0;'>"
+                            f"  <div class='tg-topbar'>"
+                            f"    <div class='tg-bot-id'><span class='tg-avatar'>AI</span>"
+                            f"    <span class='tg-bot-name'>{html.escape(TELEGRAM_BOT_USERNAME)} → {html.escape(pending_otp['telegram_username'])}</span></div>"
+                            f"    <span style='font-size:0.72rem; color:#2DD4BF;'>LOGIN OTP</span>"
+                            f"  </div>"
+                            f"  <div class='tg-bubble'>"
+                            f"    <b>🔐 Telegram Login Verification</b>\n\n"
+                            f"    Your 6-digit login code is: <b style='font-size:1.15rem; color:#FFFFFF; letter-spacing:2px;'>{html.escape(pending_otp['code'])}</b>\n"
+                            f"    Expires in 5 minutes."
+                            f"  </div>"
+                            f"</div>",
+                            unsafe_allow_html=True,
+                        )
 
                 with st.form("otp_verify_form", clear_on_submit=False):
                     entered_code = st.text_input(
@@ -739,6 +754,11 @@ def _render_auth_page() -> None:
                                 st.session_state["current_user"] = loaded_user
                                 if loaded_user.get("session_token"):
                                     st.query_params["session"] = str(loaded_user["session_token"])
+                                    if _is_loopback_request():
+                                        save_active_local_session(
+                                            str(loaded_user["username"]),
+                                            str(loaded_user["session_token"]),
+                                        )
                                 st.session_state["show_watchlist_prompt"] = True
                                 st.session_state["view_mode"] = "dashboard"
                                 st.toast(f"Telegram verified! {msg}", icon="✅")
@@ -1385,15 +1405,20 @@ def main() -> None:
     if "view_mode" not in st.session_state:
         st.session_state["view_mode"] = "dashboard"
 
-    # Restore signed-in session automatically from ?session= OR persisted local session across restarts
+    is_local_host = _is_loopback_request()
+    if not is_local_host:
+        # Never allow shared server-wide disk auto-login on multi-user public/cloud deployments
+        clear_active_local_session()
+
+    # Restore signed-in session from THIS browser's ?session= token (or .active_session.json on localhost only)
     if not st.session_state.get("current_user"):
         url_token = st.query_params.get("session", "")
         if isinstance(url_token, list):
             url_token = url_token[0] if url_token else ""
         restored = get_user_by_session_token(str(url_token))
-        if restored:
+        if restored and is_local_host:
             save_active_local_session(str(restored["username"]), str(restored["session_token"]))
-        else:
+        elif not restored and is_local_host:
             restored = get_active_local_session()
         if restored:
             st.session_state["current_user"] = restored

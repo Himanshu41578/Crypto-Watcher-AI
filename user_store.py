@@ -27,6 +27,7 @@ CHATS_CACHE_PATH = Path(__file__).with_name("telegram_chats.json")
 ACTIVE_SESSION_PATH = Path(__file__).with_name(".active_session.json")
 TELEGRAM_BOT_USERNAME = "@WatcherAI_1722_bot"
 TELEGRAM_BOT_URL = "https://t.me/WatcherAI_1722_bot"
+_DB_LOCK = threading.RLock()
 _ALERT_LOCK = threading.Lock()
 ALERT_COOLDOWN_SEC = 5400  # 1.5-hour cooldown window per coin (within 1-2h limit)
 ALERT_WINDOW_SEC = 7200    # 2-hour max window per coin
@@ -64,19 +65,23 @@ def _hash_pin(pin: str) -> str:
 
 
 def _load_db() -> dict[str, dict[str, Any]]:
-    """Load users dictionary from local JSON file."""
-    if not DB_PATH.exists():
-        return {}
-    try:
-        data = json.loads(DB_PATH.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    """Load users dictionary safely from local JSON file."""
+    with _DB_LOCK:
+        if not DB_PATH.exists():
+            return {}
+        try:
+            data = json.loads(DB_PATH.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
 
 
 def _save_db(db: dict[str, dict[str, Any]]) -> None:
-    """Persist users dictionary to local JSON file."""
-    DB_PATH.write_text(json.dumps(db, indent=2), encoding="utf-8")
+    """Atomically persist users dictionary to local JSON file."""
+    with _DB_LOCK:
+        tmp_path = DB_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(db, indent=2), encoding="utf-8")
+        os.replace(tmp_path, DB_PATH)
 
 
 def normalize_telegram_handle(handle: str) -> str:
@@ -273,7 +278,7 @@ def clear_active_local_session() -> None:
 
 
 def get_active_local_session() -> dict[str, Any] | None:
-    """Restore the active signed-in user across app restarts even without URL query params."""
+    """Restore the active signed-in user on strict localhost desktop runs ONLY."""
     db = _load_db()
     if ACTIVE_SESSION_PATH.exists():
         try:
@@ -285,16 +290,6 @@ def get_active_local_session() -> dict[str, Any] | None:
                 return user
         except Exception:
             pass
-
-    # Fallback: if an existing user has an active session_token in users_db.json, restore the latest login
-    candidates = [
-        u for u in db.values() if isinstance(u, dict) and str(u.get("session_token") or "").strip()
-    ]
-    if candidates:
-        candidates.sort(key=lambda u: float(u.get("last_login_ts", 0.0)), reverse=True)
-        chosen = candidates[0]
-        save_active_local_session(str(chosen["username"]), str(chosen["session_token"]))
-        return chosen
     return None
 
 
@@ -323,47 +318,45 @@ def sign_in_or_register(
     if len(tg_handle) < 3:
         return False, "Please enter your Telegram username (e.g. @alex_crypto).", None
 
-    db = _load_db()
-    pin_hash = _hash_pin(pin.strip())
+    with _DB_LOCK:
+        db = _load_db()
+        pin_hash = _hash_pin(pin.strip())
 
-    if uname in db:
-        user = db[uname]
-        if user.get("pin_hash") != pin_hash:
-            return False, "Incorrect PIN/password for this username.", None
-        if tg_handle and tg_handle != user.get("telegram_username"):
-            user["telegram_username"] = tg_handle
-        if chat_id is not None and chat_id != user.get("telegram_chat_id"):
-            user["telegram_chat_id"] = chat_id
-        if not user.get("session_token"):
-            user["session_token"] = secrets.token_urlsafe(18)
-        user["last_login_ts"] = time.time()
-        db[uname] = user
+        if uname in db:
+            user = db[uname]
+            if user.get("pin_hash") != pin_hash:
+                return False, "Incorrect PIN/password for this username.", None
+            if tg_handle and tg_handle != user.get("telegram_username"):
+                user["telegram_username"] = tg_handle
+            if chat_id is not None and chat_id != user.get("telegram_chat_id"):
+                user["telegram_chat_id"] = chat_id
+            user["session_token"] = secrets.token_urlsafe(24)
+            user["last_login_ts"] = time.time()
+            db[uname] = user
+            _save_db(db)
+            return True, f"Welcome back, {user['display_name']}!", user
+
+        new_user = {
+            "username": uname,
+            "display_name": username.strip(),
+            "pin_hash": pin_hash,
+            "telegram_username": tg_handle,
+            "telegram_chat_id": chat_id,
+            "session_token": secrets.token_urlsafe(24),
+            "last_login_ts": time.time(),
+            "watched_coins": ["bitcoin", "solana"],
+            "custom_coins": {},
+            "spike_threshold_pct": 3.0,
+            "auto_alerts_enabled": True,
+            "is_pro": False,
+            "telegram_verified": True,
+            "last_alert_ts": {},
+            "profile_anim": "aurora_halo",
+            "profile_bio": "Crypto Showcase Explorer",
+        }
+        db[uname] = new_user
         _save_db(db)
-        save_active_local_session(uname, str(user["session_token"]))
-        return True, f"Welcome back, {user['display_name']}!", user
-
-    new_user = {
-        "username": uname,
-        "display_name": username.strip(),
-        "pin_hash": pin_hash,
-        "telegram_username": tg_handle,
-        "telegram_chat_id": chat_id,
-        "session_token": secrets.token_urlsafe(18),
-        "last_login_ts": time.time(),
-        "watched_coins": ["bitcoin", "solana"],
-        "custom_coins": {},
-        "spike_threshold_pct": 3.0,
-        "auto_alerts_enabled": True,
-        "is_pro": False,
-        "telegram_verified": True,
-        "last_alert_ts": {},
-        "profile_anim": "aurora_halo",
-        "profile_bio": "Crypto Showcase Explorer",
-    }
-    db[uname] = new_user
-    _save_db(db)
-    save_active_local_session(uname, str(new_user["session_token"]))
-    return True, f"Account created for {new_user['display_name']} ({tg_handle})!", new_user
+        return True, f"Account created for {new_user['display_name']} ({tg_handle})!", new_user
 
 
 def get_user_by_session_token(token: str) -> dict[str, Any] | None:
