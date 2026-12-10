@@ -34,6 +34,13 @@ ALERT_WINDOW_SEC = 7200    # 2-hour max window per coin
 MAX_ALERTS_PER_WINDOW = 2  # Never exceed 2 alerts per coin in 2 hours
 MIN_REVERSAL_MARGIN_PCT = 5.0  # Must swing >=5% in opposite direction for 2nd alert
 MAX_SANE_SINGLE_MOVE_PCT = 35.0  # Reject impossible single-poll API-provider glitches
+FREE_WATCH_LIMIT = 4       # Standard / free user watchlist max
+PRO_WATCH_LIMIT = 12       # Pro user watchlist max
+
+
+def get_user_watch_limit(user: dict[str, Any] | None) -> int:
+    """Return the maximum watchlist coins allowed (4 for Standard, 12 for Pro)."""
+    return PRO_WATCH_LIMIT if (user and user.get("is_pro")) else FREE_WATCH_LIMIT
 
 PROFILE_ANIMATIONS: dict[str, dict[str, str]] = {
     "aurora_halo": {
@@ -542,7 +549,8 @@ def evaluate_watched_coin_alerts(user: dict[str, Any]) -> list[dict[str, Any]]:
 
     sync_custom_coins(user.get("custom_coins"))
     catalog = get_active_catalog()
-    watched = [cid for cid in user.get("watched_coins", []) if cid in catalog][:5]
+    max_coins = get_user_watch_limit(user)
+    watched = [cid for cid in user.get("watched_coins", []) if cid in catalog][:max_coins]
     if not watched:
         return []
 
@@ -619,7 +627,7 @@ def evaluate_watched_coin_alerts(user: dict[str, Any]) -> list[dict[str, Any]]:
             except Exception:
                 return None
 
-        with ThreadPoolExecutor(max_workers=min(5, len(watched))) as pool:
+        with ThreadPoolExecutor(max_workers=min(6, len(watched))) as pool:
             triggered = [res for res in pool.map(_check_one, watched) if res is not None]
 
         sent_any = False
@@ -667,7 +675,8 @@ def send_instant_watchlist_summary(user: dict[str, Any]) -> tuple[bool, str]:
 
     sync_custom_coins(user.get("custom_coins"))
     catalog = get_active_catalog()
-    watched = [cid for cid in user.get("watched_coins", []) if cid in catalog][:5]
+    max_coins = get_user_watch_limit(user)
+    watched = [cid for cid in user.get("watched_coins", []) if cid in catalog][:max_coins]
     if not watched:
         return False, "No coins selected."
 
@@ -698,12 +707,12 @@ def send_instant_watchlist_summary(user: dict[str, Any]) -> tuple[bool, str]:
         except Exception:
             return None
 
-    with ThreadPoolExecutor(max_workers=min(5, len(watched))) as pool:
+    with ThreadPoolExecutor(max_workers=min(6, len(watched))) as pool:
         coin_lines = [res for res in pool.map(_analyze_one, watched) if res]
 
     lines = [
         f"📡 Instant Watchlist Check for {user.get('telegram_username', '')}",
-        f"Tracking ({len(watched)}/5 max): " + ", ".join(catalog[c]["symbol"] for c in watched),
+        f"Tracking ({len(watched)}/{max_coins} max): " + ", ".join(catalog[c]["symbol"] for c in watched),
         "",
         *coin_lines,
     ]

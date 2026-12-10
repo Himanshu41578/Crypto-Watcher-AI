@@ -72,6 +72,8 @@ from ui_theme import (
     get_coin_theme,
 )
 from user_store import (
+    FREE_WATCH_LIMIT,
+    PRO_WATCH_LIMIT,
     PROFILE_ANIMATIONS,
     TELEGRAM_BOT_URL,
     TELEGRAM_BOT_USERNAME,
@@ -81,6 +83,7 @@ from user_store import (
     generate_and_send_telegram_code,
     get_active_local_session,
     get_user_by_session_token,
+    get_user_watch_limit,
     is_payment_ref_used,
     remove_custom_coin_from_user,
     save_active_local_session,
@@ -792,8 +795,10 @@ def _render_auth_page() -> None:
             st.caption("Built to stand out at the school showcase — calm preview of Pro capabilities:")
             st.markdown(
                 """
-                - **🔮 AI Short-Horizon Predictions (`1h / 2h / 6h / 12h`)**  
-                  Probabilistic directional outlook phrased in plain English (*"Highly likely chance to rise/dip"*) with confidence `%` and price range.
+                - **🔮 AI Short-Horizon Predictions (`1h / 2h / 6h / 12h`) + Telegram `/predict`**  
+                  Probabilistic rise/fall outlook phrased in plain English (*"Highly likely chance to rise/dip"*) with confidence `%`, price range, and Pro-only `/predict` command (3h cooldown).
+                - **📊 Watch Up to 12 Coins (vs. 4 on Standard)**  
+                  Standard accounts track up to **4 coins**; Pro unlocks watching, Telegram alerts, and AI predictions for **up to 12 coins** at once!
                 - **🎨 Custom Animated Profile Frames (Pro-Only)**  
                   Exclusive glowing profile badges (**Aurora Halo**, **Solar Orbit**, **Crimson Pulse**, **Lunar Frost**) with custom bio.
                 - **📲 Automated Watchlist Telegram Alerts**  
@@ -849,8 +854,8 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
             with st.container(border=True):
                 st.markdown("**💎 Upgrade to Crypto Watcher Pro — `$9.99 / month`**")
                 st.markdown(
-                    "- Free accounts include **Watchlist Tracking & Automated Telegram Alerts**\n"
-                    "- Pro unlocks **AI 1h / 2h / 6h / 12h Predictions** & **Custom Animated Profiles**"
+                    f"- Free accounts include **up to {FREE_WATCH_LIMIT} coins** & Telegram spike/drop alerts\n"
+                    f"- Pro unlocks **Watch Up to {PRO_WATCH_LIMIT} Coins**, **AI 1h–12h Predictions + `/predict`**, & **Custom Animated Profiles**"
                 )
                 if st.button("Proceed to Payment ($9.99/mo)", key="acct_go_upgrade", type="primary", use_container_width=True):
                     st.session_state["view_mode"] = "upgrade"
@@ -878,7 +883,11 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
                         st.session_state["current_user"] = updated
                         st.rerun()
                 if c_cancel.button("Switch to Free Plan", use_container_width=True):
-                    updated = update_user_preferences(user["username"], {"is_pro": False})
+                    trimmed = list(user.get("watched_coins", ["bitcoin"]))[:FREE_WATCH_LIMIT] or ["bitcoin"]
+                    updated = update_user_preferences(
+                        user["username"],
+                        {"is_pro": False, "watched_coins": trimmed},
+                    )
                     if updated:
                         st.session_state["current_user"] = updated
                         st.rerun()
@@ -891,14 +900,20 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
         coin_options = get_coin_options()
         all_ids = [cid for cid, _ in coin_options]
         labels = {cid: lbl for cid, lbl in coin_options}
+        watch_limit = get_user_watch_limit(user)
 
         selected_watch = st.multiselect(
-            "Choose 1 to 5 coins for automated Telegram alerts",
+            f"Choose 1 to {watch_limit} coins for automated Telegram alerts",
             options=all_ids,
-            default=[c for c in user.get("watched_coins", ["bitcoin", "solana"]) if c in all_ids][:5],
-            max_selections=5,
+            default=[c for c in user.get("watched_coins", ["bitcoin", "solana"]) if c in all_ids][:watch_limit],
+            max_selections=watch_limit,
             format_func=lambda cid: labels[cid],
         )
+        if not user.get("is_pro"):
+            st.caption(
+                f"Standard plan limit: **up to {FREE_WATCH_LIMIT} coins**. "
+                f"Upgrade to **Pro ($9.99/mo)** to watch and get alerts on **up to {PRO_WATCH_LIMIT} coins**!"
+            )
         col_t, col_e = st.columns([0.65, 0.35])
         thresh = col_t.slider(
             "Major Spike / Drop Threshold (%)",
@@ -910,14 +925,14 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
         auto_on = col_e.toggle("Automation ON", value=bool(user.get("auto_alerts_enabled", True)))
 
         c_save_w, c_inst_w = st.columns(2)
-        if c_save_w.button("Save Watchlist (1–5)", use_container_width=True):
+        if c_save_w.button(f"Save Watchlist (1–{watch_limit})", use_container_width=True):
             if not selected_watch:
-                st.error("Please select at least 1 coin (up to 5 max).")
+                st.error(f"Please select at least 1 coin (up to {watch_limit} max).")
             else:
                 updated = update_user_preferences(
                     user["username"],
                     {
-                        "watched_coins": selected_watch[:5],
+                        "watched_coins": selected_watch[:watch_limit],
                         "spike_threshold_pct": thresh,
                         "auto_alerts_enabled": auto_on,
                     },
@@ -934,7 +949,7 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
                 updated = update_user_preferences(
                     user["username"],
                     {
-                        "watched_coins": selected_watch[:5],
+                        "watched_coins": selected_watch[:watch_limit],
                         "spike_threshold_pct": thresh,
                         "auto_alerts_enabled": auto_on,
                     },
@@ -1172,8 +1187,12 @@ def _render_upgrade_page() -> None:
     b1, b2 = st.columns(2, gap="large")
     benefits = [
         (
-            "AI Short-Horizon Predictions (1h, 2h, 6h, 12h)",
-            "Get directional probability outlooks phrased clearly (e.g., 'Highly likely chance to rise') with confidence % and estimated price bands.",
+            f"Watch Up to {PRO_WATCH_LIMIT} Coins (vs. {FREE_WATCH_LIMIT} on Standard)",
+            f"Standard accounts can watch up to {FREE_WATCH_LIMIT} coins; Pro unlocks monitoring, Telegram alerts, and AI predictions on up to {PRO_WATCH_LIMIT} coins!",
+        ),
+        (
+            "AI Short-Horizon Predictions (1h, 2h, 6h, 12h) + Telegram /predict",
+            "Get directional rise/fall probability outlooks phrased clearly with confidence %, estimated price ranges, and Pro-only Telegram /predict (3h cooldown).",
         ),
         (
             "Custom Animated Profile Frames",
@@ -1181,7 +1200,7 @@ def _render_upgrade_page() -> None:
         ),
         (
             "Automated Telegram Spike & Drop Alerts",
-            "Choose only the coins you care about and receive instant automated Telegram alert previews whenever major spikes or AI anomalies hit.",
+            f"Choose up to {PRO_WATCH_LIMIT} coins with Pro (vs. {FREE_WATCH_LIMIT} on Standard) and receive instant automated Telegram alerts whenever major spikes or AI anomalies hit.",
         ),
         (
             "Whale & Catalyst Telemetry Breakdown",
@@ -1316,22 +1335,27 @@ def _render_upgrade_page() -> None:
 
 
 def _render_post_login_watchlist_prompt(user: dict[str, object]) -> None:
-    """Prompt newly logged-in user to pick 1-5 coins & send instant Telegram spike updates."""
+    """Prompt newly logged-in user to pick watchlist coins & send instant Telegram spike updates."""
     coin_options = get_coin_options()
     all_ids = [cid for cid, _ in coin_options]
     labels = {cid: lbl for cid, lbl in coin_options}
-    default_coins = [c for c in user.get("watched_coins", ["bitcoin", "solana"]) if c in all_ids][:5] or ["bitcoin"]
+    watch_limit = get_user_watch_limit(user)
+    default_coins = [c for c in user.get("watched_coins", ["bitcoin", "solana"]) if c in all_ids][:watch_limit] or ["bitcoin"]
 
     def _prompt_body() -> None:
         st.markdown(
-            f"Welcome, **{user['display_name']}**! Pick **1 to 5 coins** to track on Telegram "
+            f"Welcome, **{user['display_name']}**! Pick **1 to {watch_limit} coins** to track on Telegram "
             f"(`{user['telegram_username']}`) and get instant spike/drop updates right away."
         )
+        if not user.get("is_pro"):
+            st.caption(
+                f"Standard accounts can watch up to **{FREE_WATCH_LIMIT} coins** — upgrade to **Pro ($9.99/mo)** anytime to watch **up to {PRO_WATCH_LIMIT} coins**!"
+            )
         picked = st.multiselect(
-            "Select 1 to 5 coins (min 1, max 5)",
+            f"Select 1 to {watch_limit} coins (min 1, max {watch_limit})",
             options=all_ids,
             default=default_coins,
-            max_selections=5,
+            max_selections=watch_limit,
             format_func=lambda cid: labels[cid],
             key="login_prompt_coins",
         )
@@ -1346,13 +1370,13 @@ def _render_post_login_watchlist_prompt(user: dict[str, object]) -> None:
         c_go, c_skip = st.columns([0.62, 0.38])
         if c_go.button("Start Tracking", key="dialog_start_track_btn", type="primary", use_container_width=True):
             if len(picked) < 1:
-                st.error("Please select at least 1 coin (up to 5 maximum).")
+                st.error(f"Please select at least 1 coin (up to {watch_limit} maximum).")
             else:
                 with st.spinner("Saving watchlist & sending instant Telegram update..."):
                     updated = update_user_preferences(
                         str(user["username"]),
                         {
-                            "watched_coins": picked[:5],
+                            "watched_coins": picked[:watch_limit],
                             "spike_threshold_pct": thresh_val,
                             "auto_alerts_enabled": True,
                         },
@@ -1372,14 +1396,14 @@ def _render_post_login_watchlist_prompt(user: dict[str, object]) -> None:
             st.rerun()
 
     if hasattr(st, "dialog"):
-        @st.dialog("📲 Select 1–5 Coins for Instant Telegram Alerts")
+        @st.dialog(f"📲 Select 1–{watch_limit} Coins for Instant Telegram Alerts")
         def _modal_prompt() -> None:
             _prompt_body()
 
         _modal_prompt()
     else:
         with st.container(border=True):
-            st.markdown("#### 📲 Select 1–5 Coins for Instant Telegram Alerts")
+            st.markdown(f"#### 📲 Select 1–{watch_limit} Coins for Instant Telegram Alerts")
             _prompt_body()
 
 
@@ -1701,7 +1725,7 @@ def main() -> None:
         st.caption("Educational prediction only — all suggestions are statistical forecasts, not financial advice.")
 
         # Pro-Only Watchlist AI Signal Matrix & Instant Telegram Forecast Push
-        watched_ids = [c for c in user.get("watched_coins", ["bitcoin", "solana"]) if c in active_catalog][:5]
+        watched_ids = [c for c in user.get("watched_coins", ["bitcoin", "solana"]) if c in active_catalog][:PRO_WATCH_LIMIT]
         with st.expander("💎 Pro Watchlist AI Signal Matrix & Instant Forecast Push (Pro Only)", expanded=False):
             matrix_rows = []
             for cid in watched_ids:
@@ -1732,8 +1756,8 @@ def main() -> None:
         with st.container(border=True):
             c_lock, c_btn = st.columns([0.74, 0.26])
             c_lock.markdown(
-                "🔒 **Pro Feature (`$9.99/mo`):** Signing in includes free watchlist tracking & Telegram alerts only. "
-                "Upgrade via checkout to unlock **1h, 2h, 6h & 12h AI Predictions** plus **Custom Animated Profile Frames**."
+                f"🔒 **Pro Feature (`$9.99/mo`):** Standard accounts include tracking **up to {FREE_WATCH_LIMIT} coins** & alerts only. "
+                f"Upgrade via checkout to unlock **watching up to {PRO_WATCH_LIMIT} coins**, **1h, 2h, 6h & 12h AI Predictions + Telegram `/predict`**, and **Custom Animated Profile Frames**."
             )
             if user:
                 if c_btn.button("Upgrade ($9.99/mo)", key="top_unlock_pro", type="primary", use_container_width=True):

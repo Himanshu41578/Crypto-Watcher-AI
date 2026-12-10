@@ -32,6 +32,7 @@ from user_store import (
     build_next_alert_state,
     get_logged_in_users,
     get_user_by_telegram,
+    get_user_watch_limit,
     should_send_reversal_alert,
     update_user_preferences,
 )
@@ -44,6 +45,7 @@ DRASTIC_BURST_PCT = 2.5    # ±2.5% sudden live jump/drop between ~45s checks
 DRASTIC_24H_PCT = 5.0      # ±5.0% major 24h price swing
 MAX_SANE_BURST_PCT = 35.0  # Ignore impossible single-tick API-provider glitches
 ALERT_COOLDOWN_SEC = 5400  # 1.5-hour cooldown per coin (within 1-2h limit)
+PREDICT_COOLDOWN_SEC = 10800  # 3-hour cooldown per user for manual Pro /predict
 
 START_REPLY_TEXT = (
     "Hi, Welcome to my Bot, after signing in you can use /track anytime to get updates!"
@@ -94,7 +96,8 @@ def build_track_report(username: str = "", chat_id: int | None = None) -> str:
     lines = [f"📊 INSTANT MARKET TRACKER ({source})", ""]
 
     if user and user.get("watched_coins"):
-        watched = [c for c in user["watched_coins"] if c in active_catalog][:5]
+        max_coins = get_user_watch_limit(user)
+        watched = [c for c in user["watched_coins"] if c in active_catalog][:max_coins]
         thresh = float(user.get("spike_threshold_pct", 2.5))
         is_pro = bool(user.get("is_pro"))
 
@@ -117,7 +120,7 @@ def build_track_report(username: str = "", chat_id: int | None = None) -> str:
             except Exception:
                 return None
 
-        with ThreadPoolExecutor(max_workers=min(5, len(watched))) as pool:
+        with ThreadPoolExecutor(max_workers=min(6, len(watched))) as pool:
             w_lines = [r for r in pool.map(_watch_row, watched) if r]
 
         if w_lines:
@@ -150,6 +153,107 @@ def build_track_report(username: str = "", chat_id: int | None = None) -> str:
     return "\n".join(lines)
 
 
+def build_predict_report(username: str = "", chat_id: int | None = None) -> str:
+    """Build an on-demand Pro-only /predict rise/fall forecast across watched coins (3h cooldown)."""
+    with _ALERT_LOCK:
+        user = get_user_by_telegram(username=username, chat_id=chat_id)
+        if not user:
+            return (
+                "🔒 Please sign in at the Crypto Watcher AI website and link your Telegram account "
+                "before using /predict."
+            )
+
+        if not user.get("is_pro"):
+            return (
+                "🔒 /predict is a Pro-only feature ($9.99/mo).\n"
+                "Free accounts include /track and spike/drop alerts only — upgrade via Ethereum checkout "
+                "in the app to unlock on-demand AI rise/fall predictions!"
+            )
+
+        now_ts = time.time()
+        last_pred_ts = float(user.get("last_predict_ts") or 0.0)
+        elapsed = now_ts - last_pred_ts
+        if elapsed < PREDICT_COOLDOWN_SEC:
+            rem = int(PREDICT_COOLDOWN_SEC - elapsed)
+            hrs = rem // 3600
+            mins = (rem % 3600) // 60
+            return (
+                f"⏳ 3-Hour Cooldown Active for /predict.\n"
+                f"Please wait {hrs}h {mins}m before requesting your next Pro prediction.\n"
+                f"(You can still use /track anytime for live prices!)"
+            )
+
+        if user.get("custom_coins"):
+            sync_custom_coins(user["custom_coins"])
+        active_catalog = get_active_catalog()
+        max_coins = get_user_watch_limit(user)
+        watched = [c for c in user.get("watched_coins", []) if c in active_catalog][:max_coins]
+        if not watched:
+            return (
+                f"You haven't selected any watched coins yet! Pick 1–{max_coins} coins in your Crypto Watcher AI profile first."
+            )
+
+        compact_mode = len(watched) > 5
+
+        def _predict_one(cid: str) -> str | None:
+            try:
+                df, meta = fetch_coin_history(cid, days=14)
+                an, st_dict = analyze_market_data(df)
+                forecasts = forecast_short_horizon(an, st_dict)
+                price = float(meta["current_price"])
+                ch24 = float(meta["change_24h"])
+
+                block = [
+                    f"🪙 {meta['name']} ({meta['symbol']}) — {_fmt_price(price)} ({ch24:+.2f}% 24h)"
+                ]
+                if compact_mode:
+                    # Keep 6–12 Pro coins comfortably inside Telegram's 4096-char message limit
+                    def _short(fc: dict[str, Any]) -> str:
+                        tag = "Rise" if fc["direction"] == "up" else "Dip" if fc["direction"] == "down" else "Swing" if fc["direction"] == "volatile" else "Steady"
+                        return f"{fc['horizon'].replace('Next ', '')}: {tag} ({fc['confidence']}% | {_fmt_price(float(fc['mid_target']))})"
+
+                    block.append(f"  {_short(forecasts[0])} · {_short(forecasts[1])}")
+                    block.append(f"  {_short(forecasts[2])} · {_short(forecasts[3])}")
+                else:
+                    for fc in forecasts:
+                        arrow = (
+                            "📈"
+                            if fc["direction"] == "up"
+                            else "📉"
+                            if fc["direction"] == "down"
+                            else "⚡"
+                            if fc["direction"] == "volatile"
+                            else "➖"
+                        )
+                        est_lo = _fmt_price(float(fc["low_target"]))
+                        est_hi = _fmt_price(float(fc["high_target"]))
+                        block.append(
+                            f"  {arrow} {fc['horizon']}: {fc['headline']} ({fc['confidence']}% | {est_lo}–{est_hi})"
+                        )
+                return "\n".join(block)
+            except Exception:
+                return None
+
+        with ThreadPoolExecutor(max_workers=min(6, len(watched))) as pool:
+            coin_blocks = [res for res in pool.map(_predict_one, watched) if res]
+
+        if not coin_blocks:
+            return "Could not compute predictions right now. Please try again in a moment."
+
+        if user.get("username"):
+            update_user_preferences(str(user["username"]), {"last_predict_ts": now_ts})
+
+        header = (
+            f"🔮 PRO AI PRICE PREDICTIONS ({user['display_name']})\n"
+            f"Selected Watchlist ({len(coin_blocks)} coin{'s' if len(coin_blocks) != 1 else ''}) · Next /predict in 3 hours\n"
+        )
+        footer = (
+            "\n⚠️ Disclaimer: All forecasts are statistical ML probabilities for educational purposes only — "
+            "NOT financial, investment, or trading advice."
+        )
+        return header + "\n" + "\n\n".join(coin_blocks) + "\n" + footer
+
+
 def _handle_command(bot_token: str, chat_id: int, uname: str, cmd: str) -> None:
     """Process one Telegram bot command safely in its own try/except."""
     try:
@@ -158,13 +262,17 @@ def _handle_command(bot_token: str, chat_id: int, uname: str, cmd: str) -> None:
         elif cmd == "/track":
             report = build_track_report(username=uname, chat_id=chat_id)
             _send_message(bot_token, chat_id, report)
+        elif cmd == "/predict":
+            report = build_predict_report(username=uname, chat_id=chat_id)
+            _send_message(bot_token, chat_id, report)
         elif cmd == "/help":
             _send_message(
                 bot_token,
                 chat_id,
                 "Available commands:\n"
                 "/start — Link your Telegram account\n"
-                "/track — Show all live prices, drops & spikes right now",
+                "/track — Show all live prices, drops & spikes right now\n"
+                "/predict — Pro AI rise/fall predictions for your watched coins (3h cooldown)",
             )
     except Exception as exc:
         _send_message(bot_token, chat_id, f"Could not fetch live prices right now ({type(exc).__name__}).")
