@@ -1,0 +1,8 @@
+.venv/
+.env
+users_db.json
+telegram_chats.json
+.active_session.json
+bot_status.txt
+__pycache__/
+*.pyc
