@@ -21,6 +21,17 @@ ETH_RPC_ENDPOINTS: dict[str, list[str]] = {
 REQUEST_TIMEOUT = 10
 
 
+def get_allowed_eth_networks() -> list[str]:
+    """Return Mainnet only by default so free testnet transactions cannot unlock Pro in production.
+
+    Set ALLOW_ETH_TESTNET=true in private .env or Streamlit Secrets only during a live demo.
+    """
+    allow_testnet = os.getenv("ALLOW_ETH_TESTNET", "").strip().lower() in {"1", "true", "yes"}
+    if allow_testnet:
+        return list(ETH_RPC_ENDPOINTS.keys())
+    return ["Ethereum Mainnet"]
+
+
 def _rpc_call(rpc_urls: list[str], method: str, params: list[Any]) -> Any:
     """Call a JSON-RPC method across backup public Ethereum nodes."""
     last_err: Exception | None = None
@@ -69,6 +80,9 @@ def verify_ethereum_payment(
         int(cleaned_hash[2:], 16)
     except ValueError:
         return False, "Invalid hexadecimal characters in transaction hash.", {}
+
+    if network not in get_allowed_eth_networks():
+        return False, "Only Ethereum Mainnet payments are accepted.", {}
 
     rpc_urls = ETH_RPC_ENDPOINTS.get(network, ETH_RPC_ENDPOINTS["Ethereum Mainnet"])
 

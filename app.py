@@ -58,7 +58,7 @@ from data_fetcher import (
     sync_custom_coins,
 )
 from payment_verifier import (
-    ETH_RPC_ENDPOINTS,
+    get_allowed_eth_networks,
     verify_ethereum_payment,
 )
 from telegram_bot import get_bot_status, start_bot_listener
@@ -1176,7 +1176,7 @@ def _render_upgrade_page() -> None:
             Unlock short-horizon AI price predictions, custom animated profiles, and priority watchlist automation.
           </div>
           <div style="font-size:0.75rem; color:#6B7794; margin-top:8px;">
-            School Showcase Demo — simulated upgrade with zero real billing. Predictions are not financial advice.
+            Instant on-chain Ethereum verification — all AI predictions are probabilistic estimates, not financial advice.
           </div>
         </div>
         """,
@@ -1260,8 +1260,8 @@ def _render_upgrade_page() -> None:
                 if pay_method == "Ethereum (ETH)":
                     eth_network = st.selectbox(
                         "Ethereum Network",
-                        options=list(ETH_RPC_ENDPOINTS.keys()),
-                        help="Use Sepolia Testnet for free showcase testing, or Ethereum Mainnet for real ETH.",
+                        options=get_allowed_eth_networks(),
+                        help="Send ETH on Ethereum Mainnet and paste your transaction hash below for instant verification.",
                     )
                     if merchant_eth:
                         st.info(
