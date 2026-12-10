@@ -1483,37 +1483,38 @@ def main() -> None:
     # 1. Full-Width Coin Switcher Bar: ‹ + 6 Coins + › + ↻ (never truncates!)
     start = current_page * PAGE_SIZE
     visible_ids = coin_ids[start : start + PAGE_SIZE]
-    nav_cols = st.columns([0.06, 0.136, 0.136, 0.136, 0.136, 0.136, 0.136, 0.06, 0.064])
+    with st.container(key="coin_switcher_row"):
+        nav_cols = st.columns([0.06, 0.136, 0.136, 0.136, 0.136, 0.136, 0.136, 0.06, 0.064])
 
-    if nav_cols[0].button("‹", key="prev_coin_page", help="Previous coin", use_container_width=True):
-        new_idx = (active_idx - 1) % len(coin_ids)
-        st.session_state["selected_coin"] = coin_ids[new_idx]
-        st.session_state["coin_page"] = new_idx // PAGE_SIZE
-        st.rerun()
+        if nav_cols[0].button("‹", key="prev_coin_page", help="Previous coin", use_container_width=True):
+            new_idx = (active_idx - 1) % len(coin_ids)
+            st.session_state["selected_coin"] = coin_ids[new_idx]
+            st.session_state["coin_page"] = new_idx // PAGE_SIZE
+            st.rerun()
 
-    for slot_idx in range(PAGE_SIZE):
-        col = nav_cols[slot_idx + 1]
-        if slot_idx < len(visible_ids):
-            cid = visible_ids[slot_idx]
-            sym = active_catalog[cid]["symbol"]
-            if col.button(
-                sym,
-                key=f"quick_nav_{cid}",
-                type="primary" if cid == active_coin else "secondary",
-                use_container_width=True,
-            ):
-                st.session_state["selected_coin"] = cid
-                st.rerun()
+        for slot_idx in range(PAGE_SIZE):
+            col = nav_cols[slot_idx + 1]
+            if slot_idx < len(visible_ids):
+                cid = visible_ids[slot_idx]
+                sym = active_catalog[cid]["symbol"]
+                if col.button(
+                    sym,
+                    key=f"quick_nav_{cid}",
+                    type="primary" if cid == active_coin else "secondary",
+                    use_container_width=True,
+                ):
+                    st.session_state["selected_coin"] = cid
+                    st.rerun()
 
-    if nav_cols[7].button("›", key="next_coin_btn", help="Next coin", use_container_width=True):
-        new_idx = (active_idx + 1) % len(coin_ids)
-        st.session_state["selected_coin"] = coin_ids[new_idx]
-        st.session_state["coin_page"] = new_idx // PAGE_SIZE
-        st.rerun()
+        if nav_cols[7].button("›", key="next_coin_btn", help="Next coin", use_container_width=True):
+            new_idx = (active_idx + 1) % len(coin_ids)
+            st.session_state["selected_coin"] = coin_ids[new_idx]
+            st.session_state["coin_page"] = new_idx // PAGE_SIZE
+            st.rerun()
 
-    if nav_cols[8].button("↻", key="top_refresh", help="Refresh live market data", use_container_width=True):
-        clear_cache()
-        st.rerun()
+        if nav_cols[8].button("↻", key="top_refresh", help="Refresh live market data", use_container_width=True):
+            clear_cache()
+            st.rerun()
 
     # Sidebar Controls
     with st.sidebar:
@@ -1568,17 +1569,18 @@ def main() -> None:
         st.info(coin_meta["note"], icon="ℹ️")
 
     # 3. GRAPH SHIFTED UP (Directly below the animation, ABOVE Live Price / 24h Volume!)
-    mode_cols = st.columns([0.33, 0.33, 0.34])
-    for idx, (mode_key, mode_label) in enumerate(GRAPH_MODES):
-        dyn_label = f"🌐 All {len(active_catalog)} Coins" if mode_key == "All Coins Compare" else mode_label
-        if mode_cols[idx].button(
-            dyn_label,
-            key=f"mode_btn_{mode_key}",
-            type="primary" if st.session_state["graph_mode"] == mode_key else "secondary",
-            use_container_width=True,
-        ):
-            st.session_state["graph_mode"] = mode_key
-            st.rerun()
+    with st.container(key="graph_mode_row"):
+        mode_cols = st.columns([0.33, 0.33, 0.34])
+        for idx, (mode_key, mode_label) in enumerate(GRAPH_MODES):
+            dyn_label = f"🌐 All {len(active_catalog)} Coins" if mode_key == "All Coins Compare" else mode_label
+            if mode_cols[idx].button(
+                dyn_label,
+                key=f"mode_btn_{mode_key}",
+                type="primary" if st.session_state["graph_mode"] == mode_key else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["graph_mode"] = mode_key
+                st.rerun()
 
     active_graph_mode = st.session_state["graph_mode"]
     with st.container(border=True):
@@ -1770,13 +1772,14 @@ def main() -> None:
                     st.rerun()
 
         # Quick-question chips (exact original 3-button layout)
-        b1, b2, b3 = st.columns(3)
-        if b1.button("Why moved?", key=f"btn_dots_{safe_id}", disabled=not is_signed_in, use_container_width=True):
-            st.session_state[q_state_key] = f"Why did {coin_meta['name']} move recently?"
-        if b2.button("Risk level?", key=f"btn_risk_{safe_id}", disabled=not is_signed_in, use_container_width=True):
-            st.session_state[q_state_key] = f"How risky is {coin_meta['name']} right now?"
-        if b3.button("What is RSI?", key=f"btn_rsi_{safe_id}", disabled=not is_signed_in, use_container_width=True):
-            st.session_state[q_state_key] = "What does the current RSI tell us?"
+        with st.container(key="ai_quick_btns_row"):
+            b1, b2, b3 = st.columns(3)
+            if b1.button("Why moved?", key=f"btn_dots_{safe_id}", disabled=not is_signed_in, use_container_width=True):
+                st.session_state[q_state_key] = f"Why did {coin_meta['name']} move recently?"
+            if b2.button("Risk level?", key=f"btn_risk_{safe_id}", disabled=not is_signed_in, use_container_width=True):
+                st.session_state[q_state_key] = f"How risky is {coin_meta['name']} right now?"
+            if b3.button("What is RSI?", key=f"btn_rsi_{safe_id}", disabled=not is_signed_in, use_container_width=True):
+                st.session_state[q_state_key] = "What does the current RSI tell us?"
 
         # Single question input box + Ask button (Enter or Ask submits)
         with st.form(key=f"ai_ask_form_{safe_id}", clear_on_submit=False):

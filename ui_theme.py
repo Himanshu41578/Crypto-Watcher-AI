@@ -518,6 +518,120 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         border-radius: 16px;
         padding: 14px 16px;
     }}
+
+    /* Phone-only responsive layout (<=768px): desktop/laptop layout stays 100% untouched */
+    @media (max-width: 768px) {{
+        [data-testid="stMainBlockContainer"] {{
+            padding-top: 2.85rem !important;
+            padding-left: 0.65rem !important;
+            padding-right: 0.65rem !important;
+        }}
+        .st-key-top_header_row {{
+            position: relative !important;
+            top: 0 !important;
+            padding: 8px 10px !important;
+            border-radius: 14px !important;
+            margin-bottom: 8px !important;
+        }}
+        .st-key-top_header_row [data-testid="stHorizontalBlock"] {{
+            flex-direction: row !important;
+            flex-wrap: wrap !important;
+            gap: 6px !important;
+            align-items: center !important;
+        }}
+        .st-key-top_header_row [data-testid="stHorizontalBlock"] > div:nth-child(1) {{
+            flex: 1 1 100% !important;
+            width: 100% !important;
+            min-width: 100% !important;
+        }}
+        .st-key-top_header_row [data-testid="stHorizontalBlock"] > div:nth-child(2) {{
+            display: none !important;
+        }}
+        .st-key-top_header_row [data-testid="stHorizontalBlock"] > div:nth-child(3),
+        .st-key-top_header_row [data-testid="stHorizontalBlock"] > div:nth-child(4) {{
+            flex: 1 1 calc(50% - 4px) !important;
+            width: calc(50% - 4px) !important;
+            min-width: 0 !important;
+        }}
+        .st-key-top_header_row button {{
+            min-height: 34px !important;
+            padding: 4px 8px !important;
+            font-size: 0.78rem !important;
+        }}
+        .nav-shell {{
+            height: auto !important;
+            padding: 2px 4px !important;
+            gap: 8px !important;
+            flex-wrap: wrap !important;
+        }}
+        .brand-mark {{
+            font-size: 0.90rem !important;
+        }}
+
+        /* Compact 2-row grid for Coin Switcher on mobile instead of 9 full-width stacked bars */
+        .st-key-coin_switcher_row [data-testid="stHorizontalBlock"] {{
+            flex-direction: row !important;
+            flex-wrap: wrap !important;
+            gap: 4px !important;
+        }}
+        .st-key-coin_switcher_row [data-testid="stHorizontalBlock"] > div {{
+            flex: 1 1 17% !important;
+            width: auto !important;
+            min-width: 44px !important;
+        }}
+        .st-key-coin_switcher_row button {{
+            min-height: 34px !important;
+            height: 34px !important;
+            padding: 2px 6px !important;
+            font-size: 0.76rem !important;
+        }}
+
+        /* Keep 3 graph toggles & 3 AI quick-question pills on one compact row */
+        .st-key-graph_mode_row [data-testid="stHorizontalBlock"],
+        .st-key-ai_quick_btns_row [data-testid="stHorizontalBlock"] {{
+            flex-direction: row !important;
+            flex-wrap: nowrap !important;
+            gap: 5px !important;
+        }}
+        .st-key-graph_mode_row [data-testid="stHorizontalBlock"] > div,
+        .st-key-ai_quick_btns_row [data-testid="stHorizontalBlock"] > div {{
+            flex: 1 1 0 !important;
+            width: 0 !important;
+            min-width: 0 !important;
+        }}
+        .st-key-graph_mode_row button,
+        .st-key-ai_quick_btns_row button {{
+            min-height: 34px !important;
+            padding: 4px 5px !important;
+            font-size: 0.71rem !important;
+            white-space: nowrap !important;
+        }}
+
+        /* Compact 2-column telemetry HUD on mobile */
+        .telemetry-strip {{
+            padding: 12px 10px !important;
+            border-radius: 14px !important;
+        }}
+        .telemetry-grid {{
+            grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+            gap: 10px !important;
+        }}
+        .metric-cell, .metric-cell-last {{
+            border-right: none !important;
+            border-bottom: 1px solid rgba(148, 163, 184, 0.09);
+            padding: 4px 6px 8px 6px !important;
+        }}
+        .metric-num {{
+            font-size: 1.10rem !important;
+        }}
+        .metric-delta {{
+            font-size: 0.70rem !important;
+        }}
+        .telemetry-grid svg {{
+            width: 58px !important;
+            height: 26px !important;
+        }}
+    }}
     </style>
     """
 
@@ -749,6 +863,42 @@ def build_coin_hero_canvas(
     border-radius: 999px;
     border: 1px solid rgba(148, 163, 184, 0.14);
     backdrop-filter: blur(8px);
+  }}
+  /* Mobile-only hero adjustments inside iframe (<=640px); desktop stays identical */
+  @media (max-width: 640px) {{
+    .hero-wrap {{
+      height: 228px;
+      border-radius: 16px;
+    }}
+    .hud-grid {{
+      padding: 10px 12px;
+    }}
+    .giant-word {{
+      padding-top: 38px;
+      font-size: clamp(32px, 11vw, 52px);
+      letter-spacing: 0.03em;
+    }}
+    .top-row, .bottom-row {{
+      gap: 6px;
+    }}
+    .coin-tag, .hud-pill, .coin-desc, .telemetry-readout {{
+      font-size: 9.8px;
+      padding: 3px 8px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 49%;
+    }}
+    .center-cta-pill {{
+      padding: 6px 14px;
+      gap: 8px;
+    }}
+    .price-big {{
+      font-size: 16px;
+    }}
+    .delta-pill {{
+      font-size: 11px;
+    }}
   }}
 </style>
 </head>
