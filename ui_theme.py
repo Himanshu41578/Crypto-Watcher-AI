@@ -1851,6 +1851,541 @@ def build_lottie_loader_html(
 """
 
 
+def build_live_chart_canvas(
+    analyzed_df: pd.DataFrame,
+    coin_meta: dict[str, Any],
+    theme: dict[str, str],
+    chart_mode: str = "Easy 2D Chart",
+    price_formatted: str = "$0.00",
+    enable_live_stream: bool = True,
+) -> str:
+    """Build an interactive real-time streaming chart synced to Binance WebSocket (~1s ticks)."""
+    is_candle = chart_mode == "Candlestick"
+    sub_df = analyzed_df.tail(96 if is_candle else 360).copy()
+
+    pts: list[dict[str, Any]] = []
+    for _, row in sub_df.iterrows():
+        ts = pd.to_datetime(row["timestamp"], utc=True)
+        pts.append(
+            {
+                "t": ts.strftime("%b %d · %H:%M"),
+                "d": ts.strftime("%b %d"),
+                "o": float(row.get("open", row["price"])),
+                "h": float(row.get("high", row["price"])),
+                "l": float(row.get("low", row["price"])),
+                "c": float(row.get("close", row["price"])),
+                "v": float(row.get("volume", 0.0)),
+                "a": bool(row.get("is_anomaly", False)),
+                "as": float(row.get("anomaly_score", 0.0)),
+                "ar": str(row.get("anomaly_reason", "")),
+            }
+        )
+
+    cur_p = float(coin_meta.get("current_price") or (pts[-1]["c"] if pts else 0.0))
+    ch24 = float(coin_meta.get("change_24h") or 0.0)
+    is_live_source = str(coin_meta.get("source", "")).startswith("Live")
+    base_open_24 = (cur_p / (1.0 + ch24 / 100.0)) if (1.0 + ch24 / 100.0) > 0.05 else cur_p
+
+    payload = json.dumps(
+        {
+            "coinId": str(coin_meta.get("coin_id", "bitcoin")),
+            "name": str(coin_meta.get("name", "Bitcoin")),
+            "symbol": str(coin_meta.get("symbol", "BTC")),
+            "binancePair": str(coin_meta.get("binance_pair") or ""),
+            "mode": "candle" if is_candle else "2d",
+            "accent": theme.get("accent", "#F59E0B"),
+            "currentPrice": cur_p,
+            "change24h": ch24,
+            "baseOpen24": base_open_24,
+            "priceFormatted": price_formatted,
+            "liveStream": bool(enable_live_stream and is_live_source),
+            "points": pts,
+        }
+    )
+
+    template = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@500;600;700&family=Space+Grotesk:wght@600;700&display=swap');
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    background: transparent;
+    color: #F8FAFC;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    overflow: hidden;
+  }
+  .chart-card {
+    background: #101216;
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 16px;
+    padding: 14px 16px 10px 16px;
+    width: 100%;
+    height: 416px;
+    display: flex;
+    flex-direction: column;
+  }
+  .hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .sub {
+    font-size: 13px;
+    color: #9CA3AF;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .live-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    color: #2DD4BF;
+  }
+  .live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #2DD4BF;
+    animation: pulseDot 1.3s ease-in-out infinite;
+  }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.8); }
+  }
+  .price-main {
+    font-family: 'Space Grotesk', sans-serif;
+    font-size: 29px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: #F9FAFB;
+    line-height: 1.15;
+    margin-top: 2px;
+    transition: color 0.25s ease;
+  }
+  .delta-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    margin-top: 4px;
+    white-space: nowrap;
+  }
+  .canvas-box {
+    position: relative;
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: crosshair;
+  }
+  @media (max-width: 640px) {
+    .chart-card { padding: 11px 10px 8px 10px; height: 372px; }
+    .price-main { font-size: 22px; }
+    .delta-pill { font-size: 11.5px; padding: 4px 9px; }
+  }
+</style>
+</head>
+<body>
+  <div class="chart-card">
+    <div class="hdr">
+      <div>
+        <div class="sub">
+          <span id="hdrTitle"></span>
+          <span id="liveBadge" class="live-tag"><span id="liveDot" class="live-dot"></span><span id="liveText">LIVE ~1s</span></span>
+        </div>
+        <div id="livePrice" class="price-main"></div>
+      </div>
+      <div id="deltaPill" class="delta-pill">
+        <span id="deltaPct"></span>
+        <span style="color:#9CA3AF; font-weight:400;">vs 24h ago</span>
+      </div>
+    </div>
+    <div class="canvas-box">
+      <canvas id="chartCanvas"></canvas>
+    </div>
+  </div>
+
+  <script>
+    const cfg = __PAYLOAD__;
+    const canvas = document.getElementById('chartCanvas');
+    const ctx = canvas.getContext('2d');
+    const priceEl = document.getElementById('livePrice');
+    const deltaPill = document.getElementById('deltaPill');
+    const deltaPctEl = document.getElementById('deltaPct');
+    const liveBadge = document.getElementById('liveBadge');
+    const liveDot = document.getElementById('liveDot');
+    const liveText = document.getElementById('liveText');
+
+    document.getElementById('hdrTitle').textContent = `${cfg.name} (${cfg.symbol}) price over time`;
+    priceEl.textContent = cfg.priceFormatted;
+
+    const points = Array.isArray(cfg.points) ? cfg.points.map(p => ({ ...p })) : [];
+    let targetPrice = Number(cfg.currentPrice) || (points.length ? points[points.length - 1].c : 0);
+    let smoothPrice = targetPrice;
+    let lastTickDir = Number(cfg.change24h) >= 0 ? 1 : -1;
+    let hoverIdx = null;
+    let flashTimer = null;
+
+    function formatLiveUsd(v) {
+      if (!v || Number.isNaN(v)) return '$0.00';
+      if (v >= 100) return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      if (v >= 1) return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 3, maximumFractionDigits: 3 });
+      if (v >= 0.01) return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+      if (v >= 0.0001) return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 6, maximumFractionDigits: 6 });
+      if (v >= 0.000001) return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 8, maximumFractionDigits: 8 });
+      return '$' + v.toLocaleString('en-US', { minimumFractionDigits: 10, maximumFractionDigits: 10 });
+    }
+
+    function updateDeltaUI(chPct) {
+      const up = chPct >= 0;
+      deltaPill.style.background = up ? 'rgba(34, 197, 94, 0.14)' : 'rgba(239, 68, 68, 0.14)';
+      deltaPill.style.color = up ? '#4ADE80' : '#F87171';
+      deltaPctEl.textContent = `${up ? '↑' : '↓'} ${Math.abs(chPct).toFixed(2)}%`;
+    }
+    updateDeltaUI(Number(cfg.change24h) || 0);
+
+    if (!cfg.liveStream) {
+      liveText.textContent = 'SNAPSHOT';
+      liveBadge.style.color = '#9CA3AF';
+      liveDot.style.background = '#9CA3AF';
+      liveDot.style.animation = 'none';
+    }
+
+    function applyTick(nextPrice, ch24Override = null) {
+      if (!nextPrice || Number.isNaN(nextPrice) || nextPrice <= 0) return;
+      const prev = targetPrice;
+      if (nextPrice > prev) lastTickDir = 1;
+      else if (nextPrice < prev) lastTickDir = -1;
+      targetPrice = nextPrice;
+
+      if (points.length) {
+        const last = points[points.length - 1];
+        last.c = targetPrice;
+        last.h = Math.max(last.h, targetPrice);
+        last.l = Math.min(last.l, targetPrice);
+      }
+
+      const tickColor = lastTickDir >= 0 ? '#2DD4BF' : '#FB7185';
+      priceEl.textContent = formatLiveUsd(targetPrice);
+      priceEl.style.color = tickColor;
+      if (flashTimer) clearTimeout(flashTimer);
+      flashTimer = setTimeout(() => { priceEl.style.color = '#F9FAFB'; }, 420);
+
+      liveBadge.style.color = tickColor;
+      liveDot.style.background = tickColor;
+
+      if (ch24Override !== null && !Number.isNaN(ch24Override)) {
+        updateDeltaUI(ch24Override);
+      } else if (cfg.baseOpen24 > 0) {
+        updateDeltaUI(((targetPrice - cfg.baseOpen24) / cfg.baseOpen24) * 100.0);
+      }
+    }
+
+    function startCoinGeckoPoll() {
+      if (!cfg.coinId) return;
+      setInterval(async () => {
+        try {
+          const r = await fetch(`https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(cfg.coinId)}&vs_currencies=usd&include_24hr_change=true`);
+          if (!r.ok) return;
+          const j = await r.json();
+          const row = j[cfg.coinId];
+          if (row && row.usd > 0) {
+            applyTick(Number(row.usd), row.usd_24h_change != null ? Number(row.usd_24h_change) : null);
+          }
+        } catch (e) {}
+      }, 20000);
+    }
+
+    // Primary real-time stream: Binance public WebSocket (~1s updates synced with hero)
+    if (cfg.liveStream && cfg.binancePair) {
+      let gotWsTick = false;
+      let wsRetries = 0;
+      (function connectWs() {
+        try {
+          const ws = new WebSocket(`wss://data-stream.binance.vision/ws/${cfg.binancePair.toLowerCase()}@miniTicker`);
+          ws.onmessage = (evt) => {
+            const msg = JSON.parse(evt.data);
+            const p = parseFloat(msg.c);
+            const open24 = parseFloat(msg.o);
+            if (!p || Number.isNaN(p)) return;
+            gotWsTick = true;
+            const ch = (open24 > 0) ? ((p - open24) / open24) * 100.0 : null;
+            applyTick(p, ch);
+          };
+          ws.onclose = () => {
+            wsRetries++;
+            if (!gotWsTick && wsRetries >= 2) {
+              startCoinGeckoPoll();
+              return;
+            }
+            setTimeout(connectWs, 4000);
+          };
+        } catch (e) {
+          startCoinGeckoPoll();
+        }
+      })();
+    } else if (cfg.liveStream) {
+      startCoinGeckoPoll();
+    }
+
+    let currentPadR = 92;
+    canvas.addEventListener('mousemove', (e) => {
+      if (!points.length) return;
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const plotW = Math.max(rect.width - 10 - currentPadR, 1);
+      const idx = Math.round(((x - 10) / plotW) * (points.length - 1));
+      hoverIdx = (idx >= 0 && idx < points.length) ? idx : null;
+    });
+    canvas.addEventListener('mouseleave', () => { hoverIdx = null; });
+
+    function draw(nowMs) {
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.clientWidth;
+      const h = canvas.clientHeight;
+      if (w <= 0 || h <= 0) {
+        requestAnimationFrame(draw);
+        return;
+      }
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      if (!points.length) {
+        requestAnimationFrame(draw);
+        return;
+      }
+
+      smoothPrice += (targetPrice - smoothPrice) * 0.28;
+      const renderPts = points.slice();
+      const lastRef = renderPts[renderPts.length - 1];
+      renderPts[renderPts.length - 1] = {
+        ...lastRef,
+        c: smoothPrice,
+        h: Math.max(lastRef.h, smoothPrice),
+        l: Math.min(lastRef.l, smoothPrice),
+      };
+
+      const pillText = formatLiveUsd(targetPrice);
+      ctx.font = 'bold 11.5px "JetBrains Mono", monospace';
+      const pillW = Math.max(76, Math.ceil(ctx.measureText(pillText).width + 14));
+      currentPadR = pillW + 12;
+
+      const padL = 8, padR = currentPadR, padT = 14, padB = 22;
+      const plotW = Math.max(w - padL - padR, 40);
+      const totalPlotH = Math.max(h - padT - padB, 50);
+      const isCandle = cfg.mode === 'candle';
+      const priceH = isCandle ? totalPlotH * 0.74 : totalPlotH;
+
+      let minP = Infinity, maxP = -Infinity, maxVol = 1;
+      for (const pt of renderPts) {
+        const lo = isCandle ? pt.l : pt.c;
+        const hi = isCandle ? pt.h : pt.c;
+        if (lo < minP) minP = lo;
+        if (hi > maxP) maxP = hi;
+        if (pt.v > maxVol) maxVol = pt.v;
+      }
+      const span = Math.max(maxP - minP, Math.abs(maxP) * 0.002, 1e-12);
+      minP -= span * 0.14;
+      maxP += span * 0.08;
+
+      const xAt = (i) => padL + (i / Math.max(renderPts.length - 1, 1)) * plotW;
+      const yAt = (val) => padT + (1 - (val - minP) / (maxP - minP)) * priceH;
+
+      // Dotted horizontal grid lines + right-axis scale
+      ctx.font = '11px "JetBrains Mono", monospace';
+      ctx.textBaseline = 'middle';
+      for (let g = 0; g <= 3; g++) {
+        const frac = g / 3;
+        const y = padT + frac * priceH;
+        const val = maxP - frac * (maxP - minP);
+        ctx.save();
+        ctx.setLineDash([2, 4]);
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.07)';
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + plotW, y);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = '#717684';
+        ctx.fillText(formatLiveUsd(val), padL + plotW + 6, y);
+      }
+
+      // Bottom date ticks
+      ctx.font = '11px "Inter", sans-serif';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = '#717684';
+      const tickCount = Math.min(5, renderPts.length);
+      for (let k = 0; k < tickCount; k++) {
+        const idx = Math.round((k / Math.max(tickCount - 1, 1)) * (renderPts.length - 1));
+        const tx = xAt(idx);
+        const lbl = k === tickCount - 1 ? (cfg.liveStream ? 'Live' : renderPts[idx].d) : renderPts[idx].d;
+        ctx.textAlign = k === 0 ? 'left' : k === tickCount - 1 ? 'right' : 'center';
+        ctx.fillText(lbl, tx, padT + totalPlotH + 6);
+      }
+      ctx.textAlign = 'left';
+
+      if (!isCandle) {
+        const grad = ctx.createLinearGradient(0, padT, 0, padT + priceH);
+        grad.addColorStop(0, 'rgba(255, 255, 255, 0.12)');
+        grad.addColorStop(1, 'rgba(255, 255, 255, 0.01)');
+        ctx.beginPath();
+        ctx.moveTo(xAt(0), padT + priceH);
+        renderPts.forEach((pt, i) => ctx.lineTo(xAt(i), yAt(pt.c)));
+        ctx.lineTo(xAt(renderPts.length - 1), padT + priceH);
+        ctx.closePath();
+        ctx.fillStyle = grad;
+        ctx.fill();
+
+        ctx.beginPath();
+        renderPts.forEach((pt, i) => {
+          const x = xAt(i), y = yAt(pt.c);
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.strokeStyle = '#E5E7EB';
+        ctx.lineWidth = 1.9;
+        ctx.stroke();
+
+        // AI Anomaly dots
+        for (let i = 0; i < renderPts.length; i++) {
+          const pt = renderPts[i];
+          if (!pt.a) continue;
+          ctx.beginPath();
+          ctx.arc(xAt(i), yAt(pt.c), 3.8, 0, Math.PI * 2);
+          ctx.fillStyle = '#F43F5E';
+          ctx.fill();
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+        }
+      } else {
+        const volTop = padT + priceH + 10;
+        const volH = Math.max(totalPlotH - priceH - 12, 16);
+        const stepW = plotW / Math.max(renderPts.length, 1);
+        const bodyW = Math.max(2, Math.min(8, stepW * 0.62));
+        for (let i = 0; i < renderPts.length; i++) {
+          const pt = renderPts[i];
+          const x = xAt(i);
+          const up = pt.c >= pt.o;
+          const col = up ? '#2DD4BF' : '#FB7185';
+          // Candlestick wick & body
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.moveTo(x, yAt(pt.h));
+          ctx.lineTo(x, yAt(pt.l));
+          ctx.stroke();
+          const yTop = yAt(Math.max(pt.o, pt.c));
+          const yBot = yAt(Math.min(pt.o, pt.c));
+          ctx.fillStyle = col;
+          ctx.fillRect(x - bodyW / 2, yTop, bodyW, Math.max(1.8, yBot - yTop));
+          // Volume bar
+          const vh = (pt.v / maxVol) * volH;
+          ctx.fillStyle = up ? 'rgba(45, 212, 191, 0.45)' : 'rgba(251, 113, 133, 0.45)';
+          ctx.fillRect(x - bodyW / 2, volTop + volH - vh, bodyW, vh);
+        }
+      }
+
+      // Live dashed price line + pulsing dot + right-axis money pill (colors flip synchronously!)
+      const liveY = yAt(smoothPrice);
+      const liveX = xAt(renderPts.length - 1);
+      const tipColor = lastTickDir >= 0 ? '#2DD4BF' : '#FB7185';
+
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = tipColor + '88';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(padL, liveY);
+      ctx.lineTo(padL + plotW, liveY);
+      ctx.stroke();
+      ctx.restore();
+
+      // Right-axis live money pill next to dot
+      const pillY = Math.max(padT + 10, Math.min(padT + priceH - 10, liveY));
+      ctx.fillStyle = tipColor;
+      ctx.beginPath();
+      ctx.roundRect(padL + plotW + 4, pillY - 10, pillW, 20, 6);
+      ctx.fill();
+      ctx.fillStyle = '#06070B';
+      ctx.font = 'bold 11.5px "JetBrains Mono", monospace';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(pillText, padL + plotW + 10, pillY + 0.5);
+
+      // Pulsing beacon at latest live price point
+      const pulse = 0.5 + 0.5 * Math.sin(nowMs / 240);
+      ctx.beginPath();
+      ctx.arc(liveX, liveY, 5 + pulse * 6, 0, Math.PI * 2);
+      ctx.fillStyle = tipColor + '33';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(liveX, liveY, 4, 0, Math.PI * 2);
+      ctx.fillStyle = tipColor;
+      ctx.fill();
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+
+      // Hover crosshair tooltip
+      if (hoverIdx !== null && renderPts[hoverIdx]) {
+        const hp = renderPts[hoverIdx];
+        const hx = xAt(hoverIdx);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hx, padT);
+        ctx.lineTo(hx, padT + priceH);
+        ctx.stroke();
+        ctx.restore();
+
+        const extra = hp.a ? ` · Anomaly ${Math.round(hp.as)}/100` : '';
+        const label = `${hp.t}  •  ${formatLiveUsd(hp.c)}${extra}`;
+        ctx.font = '12px "Inter", sans-serif';
+        const tw = ctx.measureText(label).width + 16;
+        const bx = Math.max(padL, Math.min(hx + 8, padL + plotW - tw));
+        ctx.fillStyle = '#181B22';
+        ctx.strokeStyle = hp.a ? 'rgba(244, 63, 94, 0.55)' : 'rgba(255, 255, 255, 0.18)';
+        ctx.beginPath();
+        ctx.roundRect(bx, padT + 4, tw, 24, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#F8FAFC';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, bx + 8, padT + 16.5);
+      }
+
+      requestAnimationFrame(draw);
+    }
+
+    requestAnimationFrame(draw);
+  </script>
+</body>
+</html>
+"""
+    return template.replace("__PAYLOAD__", payload)
+
+
 def build_sparkle_burst_html() -> str:
     """Render a brief, celebratory sparkle particle burst when opening Sign In / Sign Up."""
     return """

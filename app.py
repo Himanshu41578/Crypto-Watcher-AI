@@ -75,6 +75,7 @@ from ui_theme import (
     build_animated_profile_html,
     build_coin_hero_canvas,
     build_global_css,
+    build_live_chart_canvas,
     build_lottie_loader_html,
     build_sparkle_burst_html,
     build_svg_sparkline,
@@ -559,7 +560,8 @@ def _render_telemetry_strip(
         else "tone-up"
     )
 
-    spark_price = build_svg_sparkline(analyzed_df["price"], theme["accent"], f"sp_p_{safe_id}")
+    df_spark = _anchor_live_chart_df(analyzed_df, current_price) if (refresh_live_price or live_override is not None) else analyzed_df
+    spark_price = build_svg_sparkline(df_spark["price"], theme["accent"], f"sp_p_{safe_id}")
     spark_vol = build_svg_sparkline(analyzed_df["volume"], "#818CF8", f"sp_v_{safe_id}")
     spark_rsi = build_svg_sparkline(analyzed_df["rsi"], "#2DD4BF", f"sp_r_{safe_id}")
     spark_anom = build_svg_sparkline(analyzed_df["anomaly_score"], "#F43F5E", f"sp_a_{safe_id}")
@@ -1970,94 +1972,119 @@ def main() -> None:
                 st.rerun()
 
     active_graph_mode = st.session_state["graph_mode"]
-    preloaded_comp_df = None
-    if active_graph_mode == "All Coins Compare":
+    if active_graph_mode in {"Easy 2D Chart", "Candlestick"}:
+        # Real-time ~1s Binance WebSocket canvas chart stays outside 20s fragment so stream never resets
+        live_chart_html = build_live_chart_canvas(
+            analyzed_df=analyzed_df,
+            coin_meta=coin_meta,
+            theme=theme,
+            chart_mode=active_graph_mode,
+            price_formatted=format_usd(float(coin_meta["current_price"])),
+            enable_live_stream=live_auto,
+        )
+        components.html(live_chart_html, height=424)
+
+        if live_auto and hasattr(st, "fragment"):
+            @st.fragment(run_every=20)
+            def _live_strip_fragment() -> None:
+                _render_telemetry_strip(
+                    selected_coin,
+                    days_window,
+                    theme,
+                    analyzed_df,
+                    stats,
+                    coin_meta,
+                    refresh_live_price=True,
+                )
+
+            _live_strip_fragment()
+        else:
+            _render_telemetry_strip(
+                selected_coin,
+                days_window,
+                theme,
+                analyzed_df,
+                stats,
+                coin_meta,
+                refresh_live_price=False,
+            )
+    else:
+        preloaded_comp_df = None
         with _lottie_loader(compact=True):
             preloaded_comp_df = fetch_all_coins_comparison(days=min(days_window, 14))
 
-    def _render_live_chart_and_telemetry(refresh_live: bool) -> None:
-        live_price = float(coin_meta["current_price"])
-        live_ch24 = float(coin_meta["change_24h"])
-        live_vol24 = float(coin_meta["volume_24h"])
-        live_df = analyzed_df
-        comp_df_live = preloaded_comp_df
+        def _render_live_comparison_and_telemetry(refresh_live: bool) -> None:
+            live_price = float(coin_meta["current_price"])
+            live_ch24 = float(coin_meta["change_24h"])
+            live_vol24 = float(coin_meta["volume_24h"])
+            live_df = analyzed_df
+            comp_df_live = preloaded_comp_df
 
-        if refresh_live:
-            try:
-                ov_df_live, ov_src_live = fetch_market_overview(force_refresh=True)
-                if ov_src_live.startswith("Live"):
-                    matched = ov_df_live[ov_df_live["coin_id"] == selected_coin]
-                    if not matched.empty and bool(matched.iloc[0].get("is_live", True)):
-                        row = matched.iloc[0]
-                        cand_p = float(row["current_price"] or 0.0)
-                        if cand_p > 0:
-                            live_price = cand_p
-                            live_ch24 = float(row["change_24h"] or 0.0)
-                            live_vol24 = float(row["volume_24h"] or 0.0)
-                            live_df = _anchor_live_chart_df(analyzed_df, live_price)
-                    if active_graph_mode == "All Coins Compare":
+            if refresh_live:
+                try:
+                    ov_df_live, ov_src_live = fetch_market_overview(force_refresh=True)
+                    if ov_src_live.startswith("Live"):
+                        matched = ov_df_live[ov_df_live["coin_id"] == selected_coin]
+                        if not matched.empty and bool(matched.iloc[0].get("is_live", True)):
+                            row = matched.iloc[0]
+                            cand_p = float(row["current_price"] or 0.0)
+                            if cand_p > 0:
+                                live_price = cand_p
+                                live_ch24 = float(row["change_24h"] or 0.0)
+                                live_vol24 = float(row["volume_24h"] or 0.0)
+                                live_df = _anchor_live_chart_df(analyzed_df, live_price)
                         comp_base = comp_df_live if comp_df_live is not None else fetch_all_coins_comparison(days=min(days_window, 14))
                         comp_df_live = _anchor_live_comparison_df(comp_base, ov_df_live)
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
-        with st.container(border=True):
-            badge_bg = "rgba(34, 197, 94, 0.14)" if live_ch24 >= 0 else "rgba(239, 68, 68, 0.14)"
-            badge_fg = "#4ADE80" if live_ch24 >= 0 else "#F87171"
-            arrow = "↑" if live_ch24 >= 0 else "↓"
-            st.markdown(
-                f"<div style='display:flex; justify-content:space-between; align-items:flex-start; "
-                f"background:#101216; padding:10px 14px 4px 14px; border-radius:12px 12px 0 0;'>"
-                f"  <div>"
-                f"    <div style='font-size:0.86rem; color:#9CA3AF; font-weight:500;'>"
-                f"      {html.escape(coin_meta['name'])} ({html.escape(coin_meta['symbol'])}) price over time"
-                f"    </div>"
-                f"    <div style='font-family:Space Grotesk,sans-serif; font-size:1.85rem; font-weight:700; color:#F9FAFB; margin-top:2px;'>"
-                f"      {html.escape(format_usd(live_price))}"
-                f"    </div>"
-                f"  </div>"
-                f"  <div style='display:inline-flex; align-items:center; gap:6px; background:{badge_bg}; color:{badge_fg}; "
-                f"  padding:5px 11px; border-radius:999px; font-size:0.80rem; font-weight:600; margin-top:6px;'>"
-                f"    <span>{arrow} {abs(live_ch24):.1f}%</span>"
-                f"    <span style='color:#9CA3AF; font-weight:400;'>vs 24h ago</span>"
-                f"  </div>"
-                f"</div>",
-                unsafe_allow_html=True,
-            )
+            with st.container(border=True):
+                badge_bg = "rgba(34, 197, 94, 0.14)" if live_ch24 >= 0 else "rgba(239, 68, 68, 0.14)"
+                badge_fg = "#4ADE80" if live_ch24 >= 0 else "#F87171"
+                arrow = "↑" if live_ch24 >= 0 else "↓"
+                st.markdown(
+                    f"<div style='display:flex; justify-content:space-between; align-items:flex-start; "
+                    f"background:#101216; padding:10px 14px 4px 14px; border-radius:12px 12px 0 0;'>"
+                    f"  <div>"
+                    f"    <div style='font-size:0.86rem; color:#9CA3AF; font-weight:500;'>"
+                    f"      {html.escape(coin_meta['name'])} ({html.escape(coin_meta['symbol'])}) price over time"
+                    f"    </div>"
+                    f"    <div style='font-family:Space Grotesk,sans-serif; font-size:1.85rem; font-weight:700; color:#F9FAFB; margin-top:2px;'>"
+                    f"      {html.escape(format_usd(live_price))}"
+                    f"    </div>"
+                    f"  </div>"
+                    f"  <div style='display:inline-flex; align-items:center; gap:6px; background:{badge_bg}; color:{badge_fg}; "
+                    f"  padding:5px 11px; border-radius:999px; font-size:0.80rem; font-weight:600; margin-top:6px;'>"
+                    f"    <span>{arrow} {abs(live_ch24):.1f}%</span>"
+                    f"    <span style='color:#9CA3AF; font-weight:400;'>vs 24h ago</span>"
+                    f"  </div>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
 
-            if active_graph_mode == "All Coins Compare":
                 comp_to_plot = comp_df_live if comp_df_live is not None else fetch_all_coins_comparison(days=min(days_window, 14))
                 fig = build_all_coins_chart(comp_to_plot, active_coin=selected_coin, days_window=min(days_window, 14))
-            else:
-                fig = build_easy_2d_chart(
-                    live_df,
-                    coin_name=coin_meta["name"],
-                    symbol=coin_meta["symbol"],
-                    chart_mode=active_graph_mode,
-                    theme=theme,
-                )
-            st.plotly_chart(fig, use_container_width=True, key=f"live_chart_{safe_id}_{active_graph_mode}")
+                st.plotly_chart(fig, use_container_width=True, key=f"live_chart_{safe_id}_{active_graph_mode}")
 
-        _render_telemetry_strip(
-            selected_coin,
-            days_window,
-            theme,
-            live_df,
-            stats,
-            coin_meta,
-            refresh_live_price=False,
-            live_override=(live_price, live_ch24, live_vol24),
-        )
+            _render_telemetry_strip(
+                selected_coin,
+                days_window,
+                theme,
+                live_df,
+                stats,
+                coin_meta,
+                refresh_live_price=False,
+                live_override=(live_price, live_ch24, live_vol24),
+            )
 
-    # Live Chart + Telemetry Strip move together every 20s when Auto-refresh is ON
-    if live_auto and hasattr(st, "fragment"):
-        @st.fragment(run_every=20)
-        def _live_market_fragment() -> None:
-            _render_live_chart_and_telemetry(refresh_live=True)
+        if live_auto and hasattr(st, "fragment"):
+            @st.fragment(run_every=20)
+            def _live_market_fragment() -> None:
+                _render_live_comparison_and_telemetry(refresh_live=True)
 
-        _live_market_fragment()
-    else:
-        _render_live_chart_and_telemetry(refresh_live=False)
+            _live_market_fragment()
+        else:
+            _render_live_comparison_and_telemetry(refresh_live=False)
 
     # 5. Pro ($9.99/mo) AI Horizon Price Predictions (1h, 2h, 6h, 12h)
     st.markdown("#### 🔮 AI Short-Horizon Predictions — Next 1, 2, 6 & 12 Hours")
