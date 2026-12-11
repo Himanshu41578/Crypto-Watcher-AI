@@ -202,20 +202,38 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         top: 0.45rem !important;
         z-index: 1000001 !important;
         pointer-events: auto !important;
-        background: rgba(6, 7, 11, 0.80);
+        background: rgba(6, 7, 11, 0.82);
         backdrop-filter: blur(14px);
-        border: 1px solid rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.09);
         border-radius: 999px;
-        padding: 6px 110px 6px 22px;
+        padding: 5px 104px 5px 20px;
         margin-bottom: 10px;
     }}
     .st-key-top_header_row [data-testid="stHorizontalBlock"] {{
         align-items: center !important;
+        gap: 0.5rem !important;
+    }}
+    .st-key-top_header_row [data-testid="stColumn"] {{
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: center !important;
+    }}
+    .st-key-top_header_row [data-testid="stVerticalBlock"],
+    .st-key-top_header_row [data-testid="stElementContainer"],
+    .st-key-top_header_row [data-testid="stMarkdownContainer"],
+    .st-key-top_header_row .stButton {{
+        margin: 0 !important;
+        padding: 0 !important;
+    }}
+    .st-key-top_header_row [data-testid="stMarkdownContainer"] > p {{
+        margin: 0 !important;
     }}
     .st-key-top_header_row button {{
         pointer-events: auto !important;
         position: relative;
         z-index: 1000002 !important;
+        min-height: 36px !important;
+        height: 36px !important;
     }}
     @keyframes signInShimmer {{
         0% {{ box-shadow: 0 0 0 0 rgba(255, 255, 255, 0.35); }}
@@ -342,9 +360,9 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
     .nav-shell {{
         background: transparent;
         border: none;
-        min-height: 38px;
+        min-height: 36px;
         height: auto;
-        padding: 2px 6px;
+        padding: 0 4px;
         display: flex;
         align-items: center;
         gap: 10px;
@@ -355,18 +373,19 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         display: inline-flex;
         align-items: center;
         gap: 9px;
-        padding: 4px 12px 4px 5px;
-        border-radius: 999px;
-        background: rgba(15, 20, 34, 0.82);
-        border: 1px solid rgba(148, 163, 184, 0.18);
+        padding: 1px 4px 1px 12px;
+        margin-left: 2px;
+        border-left: 1px solid rgba(255, 255, 255, 0.14);
+        background: transparent;
         min-width: 0;
         max-width: 100%;
     }}
     .top-profile-meta {{
         display: flex;
         flex-direction: column;
+        justify-content: center;
         min-width: 0;
-        line-height: 1.15;
+        line-height: 1.18;
     }}
     .top-profile-row1 {{
         display: flex;
@@ -378,18 +397,18 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         white-space: nowrap;
     }}
     .top-profile-row2 {{
-        font-size: 0.69rem;
-        color: #9AA5C2;
+        font-size: 0.68rem;
+        color: #8E99B6;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        max-width: 310px;
+        max-width: 320px;
         margin-top: 1px;
     }}
     .top-ring-wrap {{
         position: relative;
-        width: 34px;
-        height: 34px;
+        width: 32px;
+        height: 32px;
         flex-shrink: 0;
         display: flex;
         align-items: center;
@@ -399,8 +418,8 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
     .top-ring-inner {{
         position: relative;
         z-index: 2;
-        width: 26px;
-        height: 26px;
+        width: 24px;
+        height: 24px;
         border-radius: 50%;
         background: #090C14;
         display: flex;
@@ -408,7 +427,7 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         justify-content: center;
         font-family: 'Space Grotesk', sans-serif;
         font-weight: 700;
-        font-size: 0.72rem;
+        font-size: 0.69rem;
         color: #FFFFFF;
     }}
     .brand-mark {{
@@ -634,8 +653,10 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         }}
         .top-profile-pill {{
             flex: 1 1 100% !important;
-            padding: 4px 10px 4px 5px !important;
-            border-radius: 14px !important;
+            border-left: none !important;
+            border-top: 1px solid rgba(255, 255, 255, 0.10) !important;
+            padding: 6px 2px 2px 2px !important;
+            margin-left: 0 !important;
         }}
         .top-profile-row2 {{
             max-width: 100% !important;
@@ -1681,7 +1702,7 @@ def build_animated_profile_html(
 
     if compact:
         return (
-            f"<div class='top-profile-pill' style='border-color:{glow}; box-shadow:0 0 14px {glow};'>"
+            f"<div class='top-profile-pill'>"
             f"  <div class='top-ring-wrap' style='box-shadow:0 0 12px {glow};'>"
             f"    <div class='pro-ring-spin' style='background:conic-gradient({grad});'></div>"
             f"    <div class='top-ring-inner'>{initials}</div>"
