@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import requests
@@ -24,6 +23,7 @@ _GEMINI_FALLBACK_MODELS = (GEMINI_MODEL, "gemini-3.5-flash-lite")
 _GEMINI_MODEL_LABELS = {
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
     "gemini-3.5-flash-lite": "Gemini 3.5 Flash-Lite",
+    "gemini-2.5-flash": "Gemini 2.5 Flash",
 }
 _GEMINI_THINKING_LEVELS = {
     "gemini-4-hydrogen": "low",
@@ -31,8 +31,7 @@ _GEMINI_THINKING_LEVELS = {
 }
 _AI_CACHE: dict[tuple[Any, ...], tuple[float, str, str]] = {}
 _AI_CACHE_TTL = 180
-_GEMINI_PER_CALL_TIMEOUT_SEC = 12.0
-_GEMINI_TIMEOUT_SEC = 26.0
+_GEMINI_HTTP_TIMEOUT = (4.0, 9.0)  # (connect_sec, read_sec) fast fail without hanging
 _LAST_GEMINI_STATUS = ""
 
 
@@ -88,104 +87,188 @@ def _extract_interaction_text(data: dict[str, Any]) -> str:
     return ""
 
 
+def _extract_generate_content_text(data: dict[str, Any]) -> str:
+    """Extract assistant text from a standard generateContent REST payload."""
+    for cand in data.get("candidates") or []:
+        if not isinstance(cand, dict):
+            continue
+        content = cand.get("content") or {}
+        parts = [
+            str(p.get("text") or "")
+            for p in (content.get("parts") or [])
+            if isinstance(p, dict) and p.get("text")
+        ]
+        txt = "".join(parts).strip()
+        if txt:
+            return txt
+    return ""
+
+
+def _extract_http_error(resp: requests.Response) -> str:
+    """Return a short human-readable error message from a failed Gemini HTTP response."""
+    try:
+        err_obj = resp.json().get("error") or {}
+        if err_obj.get("message"):
+            return str(err_obj["message"])[:160]
+    except Exception:
+        pass
+    return resp.text[:160]
+
+
+def _build_sdk_client(api_key: str, vertexai: bool = False):
+    """Create a google-genai Client with internal retries disabled so errors never stall for 30s."""
+    from google import genai
+
+    try:
+        from google.genai import types
+
+        http_opts = types.HttpOptions(
+            timeout=9000,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+        return genai.Client(api_key=api_key, vertexai=vertexai, http_options=http_opts)
+    except Exception:
+        return genai.Client(api_key=api_key, vertexai=vertexai)
+
+
 def _invoke_gemini(
     api_key: str,
     system_instruction: str,
     prompt: str,
     max_output_tokens: int = 520,
 ) -> tuple[str | None, str]:
-    """Call Gemini via google-genai SDK first, then official Interactions REST API fallback."""
+    """Call Gemini cleanly across Developer SDK/REST and Vertex AI Express Mode (for AQ. keys)."""
     global _LAST_GEMINI_STATUS
     errors: list[str] = []
     effective_tokens = max(int(max_output_tokens), 520)
 
-    def _run() -> tuple[str | None, str]:
-        # 1. Official google-genai SDK (Interactions API) with low/minimal thinking for fast responses
-        try:
-            from google import genai
-
-            client = genai.Client(api_key=api_key)
-            if hasattr(client, "interactions"):
-                for mdl in _GEMINI_FALLBACK_MODELS:
-                    try:
-                        t_level = _GEMINI_THINKING_LEVELS.get(mdl, "low")
-                        interaction = client.interactions.create(
-                            model=mdl,
-                            system_instruction=system_instruction,
-                            input=prompt,
-                            generation_config={
-                                "max_output_tokens": effective_tokens,
-                                "thinking_level": t_level,
-                            },
-                            store=False,
-                            timeout=_GEMINI_PER_CALL_TIMEOUT_SEC,
-                        )
-                        txt = (getattr(interaction, "output_text", None) or "").strip()
-                        if txt:
-                            return txt, _GEMINI_MODEL_LABELS.get(mdl, mdl)
-                        errors.append(f"{mdl}: empty output_text")
-                    except Exception as exc:
-                        errors.append(f"{mdl}: {type(exc).__name__}: {exc}")
-                        continue
-            else:
-                errors.append("Installed google-genai SDK has no Interactions API")
-        except Exception as exc:
-            errors.append(f"SDK: {type(exc).__name__}: {exc}")
-
-        # 2. Official Gemini Interactions REST API fallback
-        for mdl in _GEMINI_FALLBACK_MODELS:
-            try:
-                t_level = _GEMINI_THINKING_LEVELS.get(mdl, "low")
-                resp = requests.post(
-                    "https://generativelanguage.googleapis.com/v1beta/interactions",
-                    headers={
-                        "x-goog-api-key": api_key,
-                        "Api-Revision": "2026-05-20",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": mdl,
-                        "system_instruction": system_instruction,
-                        "input": prompt,
-                        "generation_config": {
+    # 1. Official google-genai SDK (Interactions API, retries disabled)
+    try:
+        client = _build_sdk_client(api_key, vertexai=False)
+        if hasattr(client, "interactions"):
+            for mdl in _GEMINI_FALLBACK_MODELS:
+                try:
+                    t_level = _GEMINI_THINKING_LEVELS.get(mdl, "low")
+                    interaction = client.interactions.create(
+                        model=mdl,
+                        system_instruction=system_instruction,
+                        input=prompt,
+                        generation_config={
                             "max_output_tokens": effective_tokens,
                             "thinking_level": t_level,
                         },
-                        "store": False,
+                        store=False,
+                        timeout=9.0,
+                    )
+                    txt = (getattr(interaction, "output_text", None) or "").strip()
+                    if txt:
+                        _LAST_GEMINI_STATUS = ""
+                        return txt, _GEMINI_MODEL_LABELS.get(mdl, mdl)
+                    errors.append(f"{mdl} SDK: empty output_text")
+                except Exception as exc:
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    errors.append(f"{mdl} SDK: {err_str}")
+                    # Stop retrying same endpoint if auth failed or network timed out
+                    if (
+                        "401" in err_str
+                        or "403" in err_str
+                        or "API_KEY" in err_str.upper()
+                        or "timeout" in type(exc).__name__.lower()
+                    ):
+                        break
+    except Exception as exc:
+        errors.append(f"SDK init: {type(exc).__name__}: {exc}")
+
+    # 2. Official Gemini Interactions REST API
+    for mdl in _GEMINI_FALLBACK_MODELS:
+        try:
+            t_level = _GEMINI_THINKING_LEVELS.get(mdl, "low")
+            resp = requests.post(
+                "https://generativelanguage.googleapis.com/v1beta/interactions",
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Api-Revision": "2026-05-20",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": mdl,
+                    "system_instruction": system_instruction,
+                    "input": prompt,
+                    "generation_config": {
+                        "max_output_tokens": effective_tokens,
+                        "thinking_level": t_level,
                     },
-                    timeout=_GEMINI_PER_CALL_TIMEOUT_SEC,
+                    "store": False,
+                },
+                timeout=_GEMINI_HTTP_TIMEOUT,
+            )
+            if resp.ok:
+                txt = _extract_interaction_text(resp.json())
+                if txt:
+                    _LAST_GEMINI_STATUS = ""
+                    return txt, _GEMINI_MODEL_LABELS.get(mdl, mdl)
+                errors.append(f"{mdl} REST: empty text")
+            else:
+                errors.append(f"{mdl} HTTP {resp.status_code}: {_extract_http_error(resp)}")
+                if resp.status_code in (401, 403):
+                    break
+        except Exception as exc:
+            errors.append(f"{mdl} REST: {type(exc).__name__}: {exc}")
+
+    # 3. Vertex AI Express Mode fallback (AQ. keys created in Google Cloud / Vertex Express)
+    if api_key.startswith("AQ."):
+        for mdl in ("gemini-2.5-flash", "gemini-3.5-flash-lite"):
+            try:
+                resp = requests.post(
+                    f"https://aiplatform.googleapis.com/v1/publishers/google/models/{mdl}:generateContent",
+                    params={"key": api_key},
+                    headers={"Content-Type": "application/json"},
+                    json={
+                        "systemInstruction": {"parts": [{"text": system_instruction}]},
+                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                        "generationConfig": {"maxOutputTokens": effective_tokens},
+                    },
+                    timeout=_GEMINI_HTTP_TIMEOUT,
                 )
                 if resp.ok:
-                    txt = _extract_interaction_text(resp.json())
+                    txt = _extract_generate_content_text(resp.json())
                     if txt:
+                        _LAST_GEMINI_STATUS = ""
                         return txt, _GEMINI_MODEL_LABELS.get(mdl, mdl)
-                    errors.append(f"{mdl} REST: empty response text")
                 else:
-                    msg = ""
-                    try:
-                        err_obj = resp.json().get("error") or {}
-                        msg = str(err_obj.get("message") or resp.text[:180])
-                    except Exception:
-                        msg = resp.text[:180]
-                    errors.append(f"{mdl} HTTP {resp.status_code}: {msg}")
+                    errors.append(f"Vertex {mdl} HTTP {resp.status_code}: {_extract_http_error(resp)}")
             except Exception as exc:
-                errors.append(f"{mdl} REST: {type(exc).__name__}: {exc}")
-        return None, ""
+                errors.append(f"Vertex {mdl}: {type(exc).__name__}: {exc}")
 
-    try:
-        pool = ThreadPoolExecutor(max_workers=1)
-        future = pool.submit(_run)
-        pool.shutdown(wait=False)
-        text, label = future.result(timeout=_GEMINI_TIMEOUT_SEC)
-        if text:
-            _LAST_GEMINI_STATUS = ""
-            return text, label
-    except Exception as exc:
-        errors.append(f"{type(exc).__name__}: {exc}")
+    # 4. Standard Gemini Developer generateContent REST fallback (in case Interactions endpoint is restricted)
+    for mdl in ("gemini-3.5-flash-lite", "gemini-2.5-flash"):
+        try:
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent",
+                headers={
+                    "x-goog-api-key": api_key,
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "system_instruction": {"parts": [{"text": system_instruction}]},
+                    "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                    "generationConfig": {"maxOutputTokens": effective_tokens},
+                },
+                timeout=_GEMINI_HTTP_TIMEOUT,
+            )
+            if resp.ok:
+                txt = _extract_generate_content_text(resp.json())
+                if txt:
+                    _LAST_GEMINI_STATUS = ""
+                    return txt, _GEMINI_MODEL_LABELS.get(mdl, mdl)
+            else:
+                errors.append(f"Dev {mdl} HTTP {resp.status_code}: {_extract_http_error(resp)}")
+        except Exception as exc:
+            errors.append(f"Dev {mdl}: {type(exc).__name__}: {exc}")
 
-    last_err = errors[-1] if errors else "Request timed out"
-    safe_err = last_err.replace(api_key, "***") if api_key else last_err
-    _LAST_GEMINI_STATUS = safe_err[:220] or "Request timed out"
+    summary = " | ".join(errors[-2:]) if errors else "No response from Gemini API"
+    safe_err = summary.replace(api_key, "***") if api_key else summary
+    _LAST_GEMINI_STATUS = safe_err[:240]
     return None, ""
 
 SYSTEM_INSTRUCTION = (
