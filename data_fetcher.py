@@ -9,6 +9,7 @@ Uses a zero-key public API cascade so the app stays LIVE even if one provider ra
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -144,6 +145,7 @@ MAINSTREAM_COINS: dict[str, dict[str, Any]] = {
 }
 
 _CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
+_REGISTRY_LOCK = threading.RLock()
 CUSTOM_COINS_REGISTRY: dict[str, dict[str, Any]] = {}
 
 # Curated popular currencies beyond the core 12 (works even offline; live search finds thousands more)
@@ -181,19 +183,22 @@ def _normalize_custom_coin(coin_id: str, name: str, symbol: str) -> dict[str, An
     }
 
 
-def sync_custom_coins(custom_coins: dict[str, dict[str, str]] | None) -> None:
-    """Sync a signed-in user's saved custom currencies into the active catalog."""
-    CUSTOM_COINS_REGISTRY.clear()
-    if not custom_coins:
-        return
-    for cid, meta in custom_coins.items():
-        if cid in MAINSTREAM_COINS:
-            continue
-        CUSTOM_COINS_REGISTRY[cid] = _normalize_custom_coin(
-            cid,
-            str(meta.get("name", cid.title())),
-            str(meta.get("symbol", cid[:4].upper())),
-        )
+def sync_custom_coins(custom_coins: dict[str, dict[str, str]] | None, replace: bool = False) -> None:
+    """Thread-safely register custom currencies into the catalog without wiping concurrent users' coins."""
+    with _REGISTRY_LOCK:
+        if replace:
+            CUSTOM_COINS_REGISTRY.clear()
+        if not custom_coins:
+            return
+        for cid, meta in custom_coins.items():
+            clean_cid = str(cid or "").strip()
+            if not clean_cid or clean_cid in MAINSTREAM_COINS:
+                continue
+            CUSTOM_COINS_REGISTRY[clean_cid] = _normalize_custom_coin(
+                clean_cid,
+                str(meta.get("name", clean_cid.title())),
+                str(meta.get("symbol", clean_cid[:4].upper())),
+            )
 
 
 def price_decimals(value: float) -> int:
@@ -223,14 +228,37 @@ def format_usd(value: float) -> str:
     return f"${val:,.{dec}f}"
 
 
-def get_active_catalog() -> dict[str, dict[str, Any]]:
-    """Return the combined dictionary of mainstream coins + user-added custom coins."""
-    return {**MAINSTREAM_COINS, **CUSTOM_COINS_REGISTRY}
+def get_active_catalog(custom_coins: dict[str, dict[str, str]] | None = None) -> dict[str, dict[str, Any]]:
+    """Return the combined dictionary of mainstream coins + custom coins (scoped cleanly if provided)."""
+    with _REGISTRY_LOCK:
+        if custom_coins is not None:
+            sync_custom_coins(custom_coins)
+            scoped: dict[str, dict[str, Any]] = dict(MAINSTREAM_COINS)
+            for cid, meta in custom_coins.items():
+                clean_cid = str(cid or "").strip()
+                if not clean_cid or clean_cid in MAINSTREAM_COINS:
+                    continue
+                scoped[clean_cid] = dict(
+                    CUSTOM_COINS_REGISTRY.get(clean_cid)
+                    or _normalize_custom_coin(
+                        clean_cid,
+                        str(meta.get("name", clean_cid.title())),
+                        str(meta.get("symbol", clean_cid[:4].upper())),
+                    )
+                )
+            return scoped
+        return {**MAINSTREAM_COINS, **CUSTOM_COINS_REGISTRY}
 
 
-def get_coin_options(include_custom: bool = True) -> list[tuple[str, str]]:
+def get_coin_options(
+    include_custom: bool = True,
+    custom_coins: dict[str, dict[str, str]] | None = None,
+) -> list[tuple[str, str]]:
     """Return a list of (coin_id, display_label) pairs for UI dropdowns."""
-    catalog = get_active_catalog() if include_custom else MAINSTREAM_COINS
+    if not include_custom:
+        catalog = MAINSTREAM_COINS
+    else:
+        catalog = get_active_catalog(custom_coins=custom_coins)
     return [
         (coin_id, f"{info['name']} ({info['symbol']})")
         for coin_id, info in catalog.items()
@@ -419,11 +447,25 @@ def _fetch_overview_coingecko() -> pd.DataFrame:
     if not rows_by_id:
         raise ValueError("No matching coins in CoinGecko payload")
 
-    fallback_df = generate_mock_overview().set_index("coin_id")
-    ordered_rows = [
-        rows_by_id[cid] if cid in rows_by_id else {"coin_id": cid, **fallback_df.loc[cid].to_dict(), "is_live": False}
-        for cid in catalog
-    ]
+    ordered_rows: list[dict[str, Any]] = []
+    for cid in catalog:
+        if cid in rows_by_id:
+            ordered_rows.append(rows_by_id[cid])
+        else:
+            mock_hist = generate_mock_history(cid, days=2)
+            p_now = float(mock_hist["price"].iloc[-1])
+            p_prev = float(mock_hist["price"].iloc[0]) or p_now
+            ordered_rows.append(
+                {
+                    "coin_id": cid,
+                    "name": catalog[cid]["name"],
+                    "symbol": catalog[cid]["symbol"],
+                    "current_price": p_now,
+                    "change_24h": ((p_now - p_prev) / p_prev) * 100.0 if p_prev else 0.0,
+                    "volume_24h": float(mock_hist["volume"].iloc[-1]),
+                    "is_live": False,
+                }
+            )
     return pd.DataFrame(ordered_rows)
 
 
@@ -528,23 +570,39 @@ def _fetch_history_coingecko(coin_id: str, days: int) -> pd.DataFrame:
     )
     response.raise_for_status()
     data = response.json()
-    prices = data.get("prices", [])
-    volumes = data.get("total_volumes", [])
+    prices = [
+        [int(p[0]), float(p[1])]
+        for p in (data.get("prices") or [])
+        if isinstance(p, (list, tuple)) and len(p) >= 2 and p[1] is not None and float(p[1]) > 0
+    ]
+    volumes = [
+        [int(v[0]), float(v[1] or 0.0)]
+        for v in (data.get("total_volumes") or [])
+        if isinstance(v, (list, tuple)) and len(v) >= 2 and v[0] is not None
+    ]
     if len(prices) < 24:
         raise ValueError("Insufficient CoinGecko historical points")
 
     price_df = pd.DataFrame(prices, columns=["ts_ms", "price"])
-    vol_df = pd.DataFrame(volumes, columns=["ts_ms", "volume"])
-    merged = pd.merge_asof(
-        price_df.sort_values("ts_ms"),
-        vol_df.sort_values("ts_ms"),
-        on="ts_ms",
-        direction="nearest",
-    )
+    if volumes:
+        vol_df = pd.DataFrame(volumes, columns=["ts_ms", "volume"])
+        merged = pd.merge_asof(
+            price_df.sort_values("ts_ms"),
+            vol_df.sort_values("ts_ms"),
+            on="ts_ms",
+            direction="nearest",
+        )
+    else:
+        merged = price_df.sort_values("ts_ms").copy()
+        merged["volume"] = 0.0
     merged["timestamp"] = pd.to_datetime(merged["ts_ms"], unit="ms", utc=True)
-    merged["price"] = merged["price"].astype(float)
-    merged["volume"] = merged["volume"].fillna(0.0).astype(float)
+    merged["price"] = pd.to_numeric(merged["price"], errors="coerce").dropna()
+    merged = merged.dropna(subset=["price"])
+    merged = merged[merged["price"] > 0]
+    merged["volume"] = pd.to_numeric(merged["volume"], errors="coerce").fillna(0.0)
     merged = merged[["timestamp", "price", "volume"]].drop_duplicates(subset=["timestamp"])
+    if len(merged) < 16:
+        raise ValueError("Insufficient valid CoinGecko points after cleanup")
     return _build_ohlc_from_prices(
         merged.reset_index(drop=True),
         volatility=float(info["volatility"]),

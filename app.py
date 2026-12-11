@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import html
 import importlib
+import json
 import os
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote
 
 import numpy as np
 import pandas as pd
@@ -52,6 +54,7 @@ from data_fetcher import (
     fetch_coin_news,
     fetch_market_overview,
     format_usd,
+    generate_mock_history,
     get_active_catalog,
     get_coin_options,
     price_decimals,
@@ -86,6 +89,7 @@ from user_store import (
     get_user_by_session_token,
     get_user_watch_limit,
     is_payment_ref_used,
+    issue_signed_session_token,
     remove_custom_coin_from_user,
     save_active_local_session,
     send_instant_watchlist_summary,
@@ -594,8 +598,71 @@ def _render_support_block() -> None:
     )
 
 
+def _get_browser_cookie_session() -> str:
+    """Read this browser's private cw_session cookie safely across closed tabs & restarts."""
+    try:
+        val = st.context.cookies.get("cw_session", "")
+        return unquote(str(val or "")).strip()
+    except Exception:
+        return ""
+
+
+def _render_browser_session_sync(token: str = "", clear: bool = False) -> None:
+    """Persist or restore this browser's own session token via cookie + localStorage (never shared across users)."""
+    if clear:
+        js = """
+        <script>
+        try {
+          const w = window.parent || window;
+          w.localStorage.removeItem('cw_session');
+          w.sessionStorage.removeItem('cw_tried');
+          w.document.cookie = 'cw_session=; path=/; max-age=0; SameSite=Lax';
+        } catch (e) {}
+        </script>
+        """
+        components.html(js, height=0)
+        return
+
+    tok_clean = str(token or "").strip()
+    if tok_clean:
+        tok_js = json.dumps(tok_clean)
+        js = f"""
+        <script>
+        try {{
+          const w = window.parent || window;
+          const tok = {tok_js};
+          w.localStorage.setItem('cw_session', tok);
+          w.sessionStorage.removeItem('cw_tried');
+          w.document.cookie = 'cw_session=' + encodeURIComponent(tok) + '; path=/; max-age=2592000; SameSite=Lax';
+        }} catch (e) {{}}
+        </script>
+        """
+        components.html(js, height=0)
+        return
+
+    # Signed-out fallback: if browser cookie wasn't attached yet but localStorage holds this user's token, restore once
+    js = """
+    <script>
+    try {
+      const w = window.parent || window;
+      const params = new URLSearchParams(w.location.search);
+      if (!params.get('session')) {
+        const saved = w.localStorage.getItem('cw_session');
+        if (saved && w.sessionStorage.getItem('cw_tried') !== saved) {
+          w.sessionStorage.setItem('cw_tried', saved);
+          w.document.cookie = 'cw_session=' + encodeURIComponent(saved) + '; path=/; max-age=2592000; SameSite=Lax';
+          params.set('session', saved);
+          w.location.replace(w.location.pathname + '?' + params.toString() + w.location.hash);
+        }
+      }
+    } catch (e) {}
+    </script>
+    """
+    components.html(js, height=0)
+
+
 def _perform_sign_out(user: dict[str, object] | None) -> None:
-    """Clear active user session cleanly across DB, local session file, URL, and transient UI state."""
+    """Clear active user session cleanly across DB, local session file, URL, browser storage, and UI state."""
     if user and user.get("username"):
         sign_out_user(str(user["username"]))
     st.session_state["current_user"] = None
@@ -607,6 +674,9 @@ def _perform_sign_out(user: dict[str, object] | None) -> None:
         "pending_selected_coin",
     ):
         st.session_state.pop(k, None)
+    for k in [k for k in list(st.session_state.keys()) if str(k).startswith(("pro_anim_select_", "pro_bio_input_"))]:
+        st.session_state.pop(k, None)
+    st.session_state["cw_clear_browser_session"] = True
     st.query_params.pop("session", None)
     st.rerun()
 
@@ -848,9 +918,6 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
     col_profile, col_alerts = st.columns([0.46, 0.54], gap="large")
 
     with col_profile:
-        st.markdown(build_animated_profile_html(user, PROFILE_ANIMATIONS), unsafe_allow_html=True)
-        st.write("")
-
         if not user.get("is_pro"):
             with st.container(border=True):
                 st.markdown("**💎 Upgrade to Crypto Watcher Pro — `$9.99 / month`**")
@@ -866,27 +933,52 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
                 st.caption(f"Billing method: **{user['payment_method']}** · $9.99/mo (Demo)")
             with st.expander("🎨 Custom Animated Profile Studio (Pro Unlocked)", expanded=True):
                 anim_keys = list(PROFILE_ANIMATIONS.keys())
-                cur_anim = user.get("profile_anim", "aurora_halo")
+                cur_anim = str(user.get("profile_anim") or "aurora_halo")
+                if cur_anim not in anim_keys:
+                    cur_anim = anim_keys[0]
+
+                select_key = f"pro_anim_select_{user['username']}"
+                if st.session_state.get(select_key) not in anim_keys:
+                    st.session_state[select_key] = cur_anim
+
                 chosen_anim = st.selectbox(
                     "Animated Ring Style",
                     options=anim_keys,
-                    index=anim_keys.index(cur_anim) if cur_anim in anim_keys else 0,
+                    key=select_key,
                     format_func=lambda k: f"{PROFILE_ANIMATIONS[k]['name']} — {PROFILE_ANIMATIONS[k]['desc']}",
                 )
-                bio_input = st.text_input("Profile Tagline", value=user.get("profile_bio", "Crypto Showcase Explorer"))
-                c_save, c_cancel = st.columns(2)
-                if c_save.button("Save Profile", type="primary", use_container_width=True):
+                if chosen_anim != cur_anim:
                     updated = update_user_preferences(
-                        user["username"],
+                        str(user["username"]),
+                        {"profile_anim": chosen_anim},
+                    )
+                    if updated:
+                        st.session_state["current_user"] = updated
+                        st.toast(
+                            f"Animated ring updated to {PROFILE_ANIMATIONS[chosen_anim]['name']}!",
+                            icon="✨",
+                        )
+                        st.rerun()
+
+                bio_input = st.text_input(
+                    "Profile Tagline",
+                    value=user.get("profile_bio", "Crypto Showcase Explorer"),
+                    key=f"pro_bio_input_{user['username']}",
+                )
+                c_save, c_cancel = st.columns(2)
+                if c_save.button("Save Profile", key="save_pro_profile_btn", type="primary", use_container_width=True):
+                    updated = update_user_preferences(
+                        str(user["username"]),
                         {"profile_anim": chosen_anim, "profile_bio": bio_input.strip() or "Pro Member"},
                     )
                     if updated:
                         st.session_state["current_user"] = updated
+                        st.toast("Profile saved!", icon="✅")
                         st.rerun()
                 if c_cancel.button("Switch to Free Plan", use_container_width=True):
                     trimmed = list(user.get("watched_coins", ["bitcoin"]))[:FREE_WATCH_LIMIT] or ["bitcoin"]
                     updated = update_user_preferences(
-                        user["username"],
+                        str(user["username"]),
                         {"is_pro": False, "watched_coins": trimmed},
                     )
                     if updated:
@@ -898,7 +990,7 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
 
     with col_alerts:
         st.markdown(f"**📲 Automated Telegram Spike & Drop Alerts → `{user['telegram_username']}`**")
-        coin_options = get_coin_options()
+        coin_options = get_coin_options(custom_coins=dict(user.get("custom_coins") or {}))
         all_ids = [cid for cid, _ in coin_options]
         labels = {cid: lbl for cid, lbl in coin_options}
         watch_limit = get_user_watch_limit(user)
@@ -1087,14 +1179,19 @@ def _render_custom_currency_manager(
                             disabled=already,
                             use_container_width=True,
                         ):
-                            updated = add_custom_coin_to_user(str(user["username"]), cid, cname, csym)
-                            if updated:
-                                st.session_state["current_user"] = updated
-                                st.session_state["pending_selected_coin"] = cid
-                                if in_dialog:
-                                    st.session_state["show_add_currency_dialog"] = False
-                                st.toast(f"Added {cname} ({csym}) to your profile!", icon="✅")
-                                st.rerun()
+                            try:
+                                updated = add_custom_coin_to_user(str(user["username"]), cid, cname, csym)
+                                if updated:
+                                    st.session_state["current_user"] = updated
+                                    st.session_state["pending_selected_coin"] = cid
+                                    if in_dialog:
+                                        st.session_state["show_add_currency_dialog"] = False
+                                    st.toast(f"Added {cname} ({csym}) to your profile!", icon="✅")
+                                    st.rerun()
+                                else:
+                                    st.warning(f"Could not save {cname} ({csym}). Please try again.")
+                            except Exception as exc:
+                                st.error(f"Could not add {cname}: {type(exc).__name__}")
                 else:
                     st.caption("No matching coins found. Try another name or ticker.")
 
@@ -1348,7 +1445,7 @@ def _render_upgrade_page() -> None:
 
 def _render_post_login_watchlist_prompt(user: dict[str, object]) -> None:
     """Prompt newly logged-in user to pick watchlist coins & send instant Telegram spike updates."""
-    coin_options = get_coin_options()
+    coin_options = get_coin_options(custom_coins=dict(user.get("custom_coins") or {}))
     all_ids = [cid for cid, _ in coin_options]
     labels = {cid: lbl for cid, lbl in coin_options}
     watch_limit = get_user_watch_limit(user)
@@ -1446,30 +1543,52 @@ def main() -> None:
         # Never allow shared server-wide disk auto-login on multi-user public/cloud deployments
         clear_active_local_session()
 
-    # Restore signed-in session from THIS browser's ?session= token (or .active_session.json on localhost only)
-    if not st.session_state.get("current_user"):
+    # Restore signed-in session from THIS browser's ?session= token or private browser cookie (or .active_session.json on localhost)
+    clear_browser_session = bool(st.session_state.pop("cw_clear_browser_session", False))
+    if not st.session_state.get("current_user") and not clear_browser_session:
         url_token = st.query_params.get("session", "")
         if isinstance(url_token, list):
             url_token = url_token[0] if url_token else ""
-        restored = get_user_by_session_token(str(url_token))
+        cookie_token = _get_browser_cookie_session()
+        restored = None
+        for cand_tok in (str(url_token or "").strip(), cookie_token):
+            if cand_tok:
+                restored = get_user_by_session_token(cand_tok)
+                if restored:
+                    break
         if restored and is_local_host:
             save_active_local_session(str(restored["username"]), str(restored["session_token"]))
         elif not restored and is_local_host:
             restored = get_active_local_session()
         if restored:
+            if not str(restored.get("session_token") or "").startswith("cw1."):
+                new_tok = issue_signed_session_token(restored)
+                updated_u = update_user_preferences(str(restored["username"]), {"session_token": new_tok})
+                if updated_u:
+                    restored = updated_u
+                else:
+                    restored["session_token"] = new_tok
             st.session_state["current_user"] = restored
             if restored.get("session_token"):
                 st.query_params["session"] = str(restored["session_token"])
-    else:
+    elif st.session_state.get("current_user"):
         curr_u = st.session_state["current_user"]
-        if curr_u.get("session_token") and not st.query_params.get("session"):
-            st.query_params["session"] = str(curr_u["session_token"])
+        tok_now = str(curr_u.get("session_token") or "")
+        if not tok_now.startswith("cw1."):
+            tok_now = issue_signed_session_token(curr_u)
+            updated_u = update_user_preferences(str(curr_u["username"]), {"session_token": tok_now})
+            if updated_u:
+                curr_u = updated_u
+                st.session_state["current_user"] = curr_u
+        if tok_now and st.query_params.get("session") != tok_now:
+            st.query_params["session"] = tok_now
 
     user = st.session_state.get("current_user")
-    sync_custom_coins(user.get("custom_coins") if user else None)
+    user_custom_coins = dict(user.get("custom_coins") or {}) if user else {}
+    sync_custom_coins(user_custom_coins)
 
-    active_catalog = get_active_catalog()
-    coin_options = get_coin_options(include_custom=True)
+    active_catalog = get_active_catalog(custom_coins=user_custom_coins)
+    coin_options = get_coin_options(include_custom=True, custom_coins=user_custom_coins)
     coin_ids = [cid for cid, _ in coin_options]
     coin_labels = {cid: label for cid, label in coin_options}
     total_pages = (len(coin_ids) + PAGE_SIZE - 1) // PAGE_SIZE
@@ -1489,24 +1608,24 @@ def main() -> None:
     theme = get_coin_theme(active_coin)
     st.markdown(build_global_css(active_coin, theme), unsafe_allow_html=True)
 
-    # Top Utility Bar aligned right beside Deploy: Brand on left, Upgrade + Sign In (or + Add Currencies once signed in) on right
+    # Top Utility Bar aligned right beside Deploy: Brand (+ Animated Profile when signed in) on left, Upgrade + Sign In / + Add Currencies on right
     with st.container(key="top_header_row"):
-        h_brand, h_spacer, h_upgrade, h_right = st.columns([0.40, 0.20, 0.16, 0.24])
+        col_weights = [0.62, 0.04, 0.14, 0.20] if user else [0.40, 0.20, 0.16, 0.24]
+        h_brand, h_spacer, h_upgrade, h_right = st.columns(col_weights)
         with h_brand:
-            user_tag = (
-                f"<span style='font-size:0.74rem; color:#2DD4BF; font-weight:600; white-space:nowrap;'>"
-                f"· {html.escape(str(user['display_name']))}</span>"
+            top_profile_html = (
+                build_animated_profile_html(user, PROFILE_ANIMATIONS, compact=True)
                 if user
                 else ""
             )
             st.markdown(
-                f"<div class='nav-shell' style='height:38px;'>"
-                f"  <div class='brand-mark'>"
-                f"    <span class='brand-dot'></span>"
-                f"    <span>Crypto Watcher AI</span>"
-                f"  </div>"
-                f"  <span style='font-size:0.72rem; color:#8C96B0; white-space:nowrap;'>{current_page + 1}/{total_pages}</span>"
-                f"  {user_tag}"
+                f"<div class='nav-shell'>"
+                f"<div class='brand-mark'>"
+                f"<span class='brand-dot'></span>"
+                f"<span>Crypto Watcher AI</span>"
+                f"</div>"
+                f"<span style='font-size:0.72rem; color:#8C96B0; white-space:nowrap;'>{current_page + 1}/{total_pages}</span>"
+                f"{top_profile_html}"
                 f"</div>",
                 unsafe_allow_html=True,
             )
@@ -1530,9 +1649,21 @@ def main() -> None:
     # Dedicated Routes
     if st.session_state["view_mode"] == "auth":
         _render_auth_page()
+        if clear_browser_session:
+            _render_browser_session_sync(clear=True)
+        elif user and user.get("session_token"):
+            _render_browser_session_sync(token=str(user["session_token"]))
+        else:
+            _render_browser_session_sync()
         return
     if st.session_state["view_mode"] == "upgrade":
         _render_upgrade_page()
+        if clear_browser_session:
+            _render_browser_session_sync(clear=True)
+        elif user and user.get("session_token"):
+            _render_browser_session_sync(token=str(user["session_token"]))
+        else:
+            _render_browser_session_sync()
         return
 
     # Prompt newly logged-in user to select 1-5 coins & send instant Telegram spike summary
@@ -1608,12 +1739,35 @@ def main() -> None:
     theme = get_coin_theme(selected_coin)
     safe_id = "".join(ch if ch.isalnum() else "_" for ch in selected_coin)
 
-    history_df, coin_meta = fetch_coin_history(
-        selected_coin,
-        days=days_window,
-        force_refresh=force_refresh,
-    )
-    analyzed_df, stats = analyze_market_data(history_df)
+    try:
+        history_df, coin_meta = fetch_coin_history(
+            selected_coin,
+            days=days_window,
+            force_refresh=force_refresh,
+        )
+        analyzed_df, stats = analyze_market_data(history_df)
+    except Exception as exc:
+        sync_custom_coins(user_custom_coins)
+        fallback_df = generate_mock_history(selected_coin, days=days_window)
+        analyzed_df, stats = analyze_market_data(fallback_df)
+        info_fb = get_active_catalog(custom_coins=user_custom_coins).get(
+            selected_coin,
+            {"name": selected_coin.title(), "symbol": selected_coin[:4].upper(), "binance_pair": ""},
+        )
+        p_now = float(fallback_df["price"].iloc[-1])
+        p_24 = float(fallback_df["price"].iloc[-25]) if len(fallback_df) >= 25 else float(fallback_df["price"].iloc[0])
+        coin_meta = {
+            "coin_id": selected_coin,
+            "name": info_fb["name"],
+            "symbol": info_fb["symbol"],
+            "binance_pair": info_fb.get("binance_pair", ""),
+            "current_price": p_now,
+            "change_24h": ((p_now - p_24) / p_24) * 100.0 if p_24 else 0.0,
+            "volume_24h": float(fallback_df["volume"].iloc[-1]),
+            "source": "Fallback Preview",
+            "cached": False,
+            "note": f"Live chart unavailable for {info_fb['name']} ({type(exc).__name__}); showing fallback preview.",
+        }
     news_items = fetch_coin_news(selected_coin, limit=4)
 
     # 2. ON TOP: Japan-Poster-Style Coin Animation & Floating Giant Coin Name
@@ -1908,6 +2062,13 @@ def main() -> None:
         "</div>",
         unsafe_allow_html=True,
     )
+
+    if clear_browser_session:
+        _render_browser_session_sync(clear=True)
+    elif user and user.get("session_token"):
+        _render_browser_session_sync(token=str(user["session_token"]))
+    else:
+        _render_browser_session_sync()
 
 
 if __name__ == "__main__":

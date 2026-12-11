@@ -206,8 +206,11 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         backdrop-filter: blur(14px);
         border: 1px solid rgba(255, 255, 255, 0.08);
         border-radius: 999px;
-        padding: 6px 124px 6px 42px;
+        padding: 6px 110px 6px 22px;
         margin-bottom: 10px;
+    }}
+    .st-key-top_header_row [data-testid="stHorizontalBlock"] {{
+        align-items: center !important;
     }}
     .st-key-top_header_row button {{
         pointer-events: auto !important;
@@ -339,11 +342,74 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
     .nav-shell {{
         background: transparent;
         border: none;
-        height: 38px;
-        padding: 0 8px;
+        min-height: 38px;
+        height: auto;
+        padding: 2px 6px;
         display: flex;
         align-items: center;
-        gap: 12px;
+        gap: 10px;
+        flex-wrap: nowrap;
+        overflow: visible;
+    }}
+    .top-profile-pill {{
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        padding: 4px 12px 4px 5px;
+        border-radius: 999px;
+        background: rgba(15, 20, 34, 0.82);
+        border: 1px solid rgba(148, 163, 184, 0.18);
+        min-width: 0;
+        max-width: 100%;
+    }}
+    .top-profile-meta {{
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        line-height: 1.15;
+    }}
+    .top-profile-row1 {{
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 0.80rem;
+        font-weight: 700;
+        color: #F8FAFC;
+        white-space: nowrap;
+    }}
+    .top-profile-row2 {{
+        font-size: 0.69rem;
+        color: #9AA5C2;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 310px;
+        margin-top: 1px;
+    }}
+    .top-ring-wrap {{
+        position: relative;
+        width: 34px;
+        height: 34px;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 50%;
+    }}
+    .top-ring-inner {{
+        position: relative;
+        z-index: 2;
+        width: 26px;
+        height: 26px;
+        border-radius: 50%;
+        background: #090C14;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: 'Space Grotesk', sans-serif;
+        font-weight: 700;
+        font-size: 0.72rem;
+        color: #FFFFFF;
     }}
     .brand-mark {{
         display: flex;
@@ -486,13 +552,15 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         display: flex;
         align-items: center;
         justify-content: center;
+        border-radius: 50%;
     }}
     .pro-ring-spin {{
         position: absolute;
         inset: 0;
         border-radius: 50%;
         padding: 3px;
-        animation: proOrbitSpin 3.5s linear infinite;
+        animation: proOrbitSpin 2.6s linear infinite;
+        will-change: transform;
     }}
     .pro-ring-inner {{
         position: relative;
@@ -561,8 +629,18 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         .nav-shell {{
             height: auto !important;
             padding: 2px 4px !important;
-            gap: 8px !important;
+            gap: 6px !important;
             flex-wrap: wrap !important;
+        }}
+        .top-profile-pill {{
+            flex: 1 1 100% !important;
+            padding: 4px 10px 4px 5px !important;
+            border-radius: 14px !important;
+        }}
+        .top-profile-row2 {{
+            max-width: 100% !important;
+            white-space: normal !important;
+            font-size: 0.67rem !important;
         }}
         .brand-mark {{
             font-size: 0.90rem !important;
@@ -1559,20 +1637,39 @@ def build_coin_hero_canvas(
 """
 
 
-def build_animated_profile_html(user: dict[str, Any], anim_styles: dict[str, dict[str, str]]) -> str:
-    """Render either a static Free user badge or a Pro-only animated halo profile card."""
+def build_animated_profile_html(
+    user: dict[str, Any],
+    anim_styles: dict[str, dict[str, str]],
+    compact: bool = False,
+) -> str:
+    """Render a Free badge or Pro animated halo profile (compact for top bar or full card)."""
     initials = html.escape((user.get("display_name") or "U")[:2].upper())
     name = html.escape(user.get("display_name") or "User")
     tg = html.escape(user.get("telegram_username") or "@not_set")
     bio = html.escape(user.get("profile_bio") or "Crypto Showcase Explorer")
+    watched_cnt = len(user.get("watched_coins") or [])
+    watch_cap = 12 if user.get("is_pro") else 4
+    stats_line = f"{bio} · {tg} · {watched_cnt}/{watch_cap} watched"
 
     if not user.get("is_pro"):
+        if compact:
+            return (
+                f"<div class='top-profile-pill'>"
+                f"  <div class='top-ring-wrap'>"
+                f"    <div class='top-ring-inner' style='border:2px solid rgba(148,163,184,0.35);'>{initials}</div>"
+                f"  </div>"
+                f"  <div class='top-profile-meta'>"
+                f"    <div class='top-profile-row1'>{name} <span style='font-size:0.68rem; color:#8C96B0; font-weight:500;'>· Free</span></div>"
+                f"    <div class='top-profile-row2'>{tg} · {watched_cnt}/{watch_cap} watched</div>"
+                f"  </div>"
+                f"</div>"
+            )
         return (
             f"<div class='free-profile-card'>"
             f"  <div class='pro-ring-inner' style='border:2px solid rgba(148,163,184,0.3);'>{initials}</div>"
             f"  <div>"
             f"    <div style='font-weight:600; color:#ECEFF7;'>{name} <span style='font-size:0.75rem; color:#8C96B0;'>· Free Plan</span></div>"
-            f"    <div style='font-size:0.80rem; color:#8C96B0;'>Telegram: {tg}</div>"
+            f"    <div style='font-size:0.80rem; color:#8C96B0;'>Telegram: {tg} · {watched_cnt}/{watch_cap} watched</div>"
             f"  </div>"
             f"</div>"
         )
@@ -1580,9 +1677,28 @@ def build_animated_profile_html(user: dict[str, Any], anim_styles: dict[str, dic
     anim_key = user.get("profile_anim", "aurora_halo")
     style = anim_styles.get(anim_key, next(iter(anim_styles.values())))
     grad = style["colors"]
+    glow = style.get("glow", "rgba(45, 212, 191, 0.55)")
+
+    if compact:
+        return (
+            f"<div class='top-profile-pill' style='border-color:{glow}; box-shadow:0 0 14px {glow};'>"
+            f"  <div class='top-ring-wrap' style='box-shadow:0 0 12px {glow};'>"
+            f"    <div class='pro-ring-spin' style='background:conic-gradient({grad});'></div>"
+            f"    <div class='top-ring-inner'>{initials}</div>"
+            f"  </div>"
+            f"  <div class='top-profile-meta'>"
+            f"    <div class='top-profile-row1'>{name}"
+            f"      <span style='background:linear-gradient(135deg,{grad}); color:#06070B; font-size:0.64rem; "
+            f"      padding:1px 7px; border-radius:999px; font-weight:700;'>PRO · {html.escape(style['name'])}</span>"
+            f"    </div>"
+            f"    <div class='top-profile-row2'>{stats_line}</div>"
+            f"  </div>"
+            f"</div>"
+        )
+
     return (
-        f"<div class='pro-profile-card'>"
-        f"  <div class='pro-ring-wrap'>"
+        f"<div class='pro-profile-card' style='border-color:{glow}; box-shadow:0 0 18px {glow}; animation:none;'>"
+        f"  <div class='pro-ring-wrap' style='box-shadow:0 0 14px {glow};'>"
         f"    <div class='pro-ring-spin' style='background:conic-gradient({grad});'></div>"
         f"    <div class='pro-ring-inner'>{initials}</div>"
         f"  </div>"
@@ -1591,7 +1707,7 @@ def build_animated_profile_html(user: dict[str, Any], anim_styles: dict[str, dic
         f"      <span style='background:linear-gradient(135deg,{grad}); color:#06070B; font-size:0.70rem; "
         f"      padding:2px 8px; border-radius:999px; font-weight:700; margin-left:6px;'>PRO · {html.escape(style['name'])}</span>"
         f"    </div>"
-        f"    <div style='font-size:0.80rem; color:#9AA5C2; margin-top:2px;'>{bio} · Telegram: <b style='color:#E2E8F8;'>{tg}</b></div>"
+        f"    <div style='font-size:0.80rem; color:#9AA5C2; margin-top:2px;'>{stats_line}</div>"
         f"  </div>"
         f"</div>"
     )

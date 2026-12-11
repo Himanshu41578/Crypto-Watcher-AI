@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -49,21 +52,25 @@ PROFILE_ANIMATIONS: dict[str, dict[str, str]] = {
     "aurora_halo": {
         "name": "Aurora Halo",
         "colors": "#2DD4BF, #818CF8, #2DD4BF",
+        "glow": "rgba(45, 212, 191, 0.58)",
         "desc": "Flowing teal-indigo gradient aura ring",
     },
     "solar_orbit": {
         "name": "Solar Orbit",
-        "colors": "#F59E0B, #FDE68A, #F97316",
+        "colors": "#F59E0B, #FDE68A, #F97316, #F59E0B",
+        "glow": "rgba(245, 158, 11, 0.65)",
         "desc": "Molten gold orbital halo",
     },
     "crimson_pulse": {
         "name": "Crimson Pulse",
-        "colors": "#F43F5E, #A855F7, #F43F5E",
+        "colors": "#F43F5E, #A855F7, #EC4899, #F43F5E",
+        "glow": "rgba(244, 63, 94, 0.62)",
         "desc": "Neon rose-violet radar pulse",
     },
     "lunar_frost": {
         "name": "Lunar Frost",
-        "colors": "#E2E8F0, #38BDF8, #94A3B8",
+        "colors": "#F8FAFC, #38BDF8, #64748B, #F8FAFC",
+        "glow": "rgba(56, 189, 248, 0.60)",
         "desc": "Monochrome silver-ice shimmer",
     },
 }
@@ -72,6 +79,69 @@ PROFILE_ANIMATIONS: dict[str, dict[str, str]] = {
 def _hash_pin(pin: str) -> str:
     """Hash a user PIN/password cleanly with SHA-256 for local demo storage."""
     return hashlib.sha256(pin.encode("utf-8")).hexdigest()
+
+
+def _get_signing_key() -> bytes:
+    """Derive a stable HMAC signing key that persists across Streamlit Cloud restarts."""
+    explicit = os.getenv("SESSION_SECRET", "").strip()
+    if explicit:
+        return hashlib.sha256(explicit.encode("utf-8")).digest()
+    seed = "|".join([
+        os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
+        os.getenv("MERCHANT_ETH_ADDRESS", "").strip(),
+        os.getenv("GEMINI_API_KEY", "").strip(),
+        "CryptoWatcherAI-Session-v1",
+    ])
+    return hashlib.sha256(seed.encode("utf-8")).digest()
+
+
+def issue_signed_session_token(user: dict[str, Any]) -> str:
+    """Create a tamper-proof HMAC-signed session token carrying full profile/Pro state."""
+    payload = {
+        "u": str(user.get("username") or "").strip().lower(),
+        "dn": str(user.get("display_name") or user.get("username") or "User"),
+        "tg": str(user.get("telegram_username") or ""),
+        "cid": user.get("telegram_chat_id"),
+        "pro": bool(user.get("is_pro")),
+        "wc": list(user.get("watched_coins") or ["bitcoin", "solana"])[:PRO_WATCH_LIMIT],
+        "cc": dict(user.get("custom_coins") or {}),
+        "th": float(user.get("spike_threshold_pct", 3.0)),
+        "ae": bool(user.get("auto_alerts_enabled", True)),
+        "pa": str(user.get("profile_anim") or "aurora_halo"),
+        "pb": str(user.get("profile_bio") or "Crypto Showcase Explorer")[:120],
+        "pm": str(user.get("payment_method") or ""),
+        "pr": str(user.get("payment_ref") or ""),
+        "lt": float(user.get("last_login_ts") or time.time()),
+    }
+    raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    compressed = zlib.compress(raw_json, level=9)
+    body_b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    sig = hmac.new(_get_signing_key(), body_b64.encode("ascii"), hashlib.sha256).digest()[:24]
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"cw1.{body_b64}.{sig_b64}"
+
+
+def _verify_signed_session_token(token: str) -> dict[str, Any] | None:
+    """Verify and decode a cw1.<payload>.<sig> signed token; returns None if invalid or tampered."""
+    if not token or not token.startswith("cw1."):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, body_b64, sig_b64 = parts
+    try:
+        expected_sig = hmac.new(_get_signing_key(), body_b64.encode("ascii"), hashlib.sha256).digest()[:24]
+        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(sig_b64, expected_b64):
+            return None
+        padded = body_b64 + "=" * (-len(body_b64) % 4)
+        compressed = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(zlib.decompress(compressed).decode("utf-8"))
+        if not isinstance(data, dict) or not data.get("u"):
+            return None
+        return data
+    except Exception:
+        return None
 
 
 def _load_db() -> dict[str, dict[str, Any]]:
@@ -123,13 +193,15 @@ def validate_credentials_before_otp(
     pin_hash = _hash_pin(pin.strip())
 
     if uname in db:
-        if is_signup:
-            # Allow existing user to sign in if PIN matches, else tell them it's taken
-            if db[uname].get("pin_hash") != pin_hash:
+        existing_hash = str(db[uname].get("pin_hash") or "")
+        if not existing_hash:
+            # Rehydrated after container restart: verify ownership via matching Telegram handle for OTP
+            if normalize_telegram_handle(db[uname].get("telegram_username", "")) != tg_handle:
+                return False, "Username exists under a different Telegram handle."
+        elif existing_hash != pin_hash:
+            if is_signup:
                 return False, "Username already exists with a different PIN. Switch to 'Sign In' or pick another username."
-        else:
-            if db[uname].get("pin_hash") != pin_hash:
-                return False, "Incorrect PIN/password for this username."
+            return False, "Incorrect PIN/password for this username."
     elif not is_signup:
         return False, "Account not found. Switch to 'Create Account (Sign Up)' to register."
 
@@ -334,17 +406,22 @@ def sign_in_or_register(
 
         if uname in db:
             user = db[uname]
-            if user.get("pin_hash") != pin_hash:
+            existing_hash = str(user.get("pin_hash") or "")
+            if not existing_hash:
+                if normalize_telegram_handle(user.get("telegram_username", "")) != tg_handle:
+                    return False, "Incorrect Telegram handle for this account.", None
+                user["pin_hash"] = pin_hash
+            elif existing_hash != pin_hash:
                 return False, "Incorrect PIN/password for this username.", None
             if tg_handle and tg_handle != user.get("telegram_username"):
                 user["telegram_username"] = tg_handle
             if chat_id is not None and chat_id != user.get("telegram_chat_id"):
                 user["telegram_chat_id"] = chat_id
-            user["session_token"] = secrets.token_urlsafe(24)
             user["last_login_ts"] = time.time()
+            user["session_token"] = issue_signed_session_token(user)
             db[uname] = user
             _save_db(db)
-            return True, f"Welcome back, {user['display_name']}!", user
+            return True, f"Welcome back, {user['display_name']}!", dict(user)
 
         new_user = {
             "username": uname,
@@ -352,7 +429,7 @@ def sign_in_or_register(
             "pin_hash": pin_hash,
             "telegram_username": tg_handle,
             "telegram_chat_id": chat_id,
-            "session_token": secrets.token_urlsafe(24),
+            "session_token": "",
             "last_login_ts": time.time(),
             "watched_coins": ["bitcoin", "solana"],
             "custom_coins": {},
@@ -364,21 +441,61 @@ def sign_in_or_register(
             "profile_anim": "aurora_halo",
             "profile_bio": "Crypto Showcase Explorer",
         }
+        new_user["session_token"] = issue_signed_session_token(new_user)
         db[uname] = new_user
         _save_db(db)
-        return True, f"Account created for {new_user['display_name']} ({tg_handle})!", new_user
+        return True, f"Account created for {new_user['display_name']} ({tg_handle})!", dict(new_user)
 
 
 def get_user_by_session_token(token: str) -> dict[str, Any] | None:
-    """Restore a signed-in user from a saved URL session token across server restarts."""
+    """Restore a signed-in user from a URL/cookie token, even after container restarts."""
     cleaned = str(token or "").strip()
     if not cleaned:
         return None
-    db = _load_db()
-    for user in db.values():
-        if user.get("session_token") == cleaned:
-            return user
-    return None
+    with _DB_LOCK:
+        db = _load_db()
+        for user in db.values():
+            if user.get("session_token") == cleaned:
+                return dict(user)
+
+        # Fallback: verify HMAC-signed token so container restarts never log users out
+        claims = _verify_signed_session_token(cleaned)
+        if not claims:
+            return None
+        uname = str(claims.get("u") or "").strip().lower()
+        if not uname:
+            return None
+        if uname in db:
+            # Respect explicit Sign Out (empty session_token in active DB)
+            if not str(db[uname].get("session_token") or "").strip():
+                return None
+            return dict(db[uname])
+
+        rehydrated: dict[str, Any] = {
+            "username": uname,
+            "display_name": str(claims.get("dn") or uname),
+            "pin_hash": "",
+            "telegram_username": str(claims.get("tg") or ""),
+            "telegram_chat_id": claims.get("cid"),
+            "session_token": cleaned,
+            "last_login_ts": float(claims.get("lt") or time.time()),
+            "watched_coins": list(claims.get("wc") or ["bitcoin", "solana"])[:PRO_WATCH_LIMIT],
+            "custom_coins": dict(claims.get("cc") or {}),
+            "spike_threshold_pct": float(claims.get("th", 3.0)),
+            "auto_alerts_enabled": bool(claims.get("ae", True)),
+            "is_pro": bool(claims.get("pro", False)),
+            "telegram_verified": True,
+            "last_alert_ts": {},
+            "profile_anim": str(claims.get("pa") or "aurora_halo"),
+            "profile_bio": str(claims.get("pb") or "Crypto Showcase Explorer"),
+            "payment_method": str(claims.get("pm") or ""),
+            "payment_ref": str(claims.get("pr") or ""),
+        }
+        if rehydrated.get("custom_coins"):
+            sync_custom_coins(rehydrated["custom_coins"])
+        db[uname] = rehydrated
+        _save_db(db)
+        return dict(rehydrated)
 
 
 def get_logged_in_users() -> list[dict[str, Any]]:
@@ -398,15 +515,36 @@ def get_logged_in_users() -> list[dict[str, Any]]:
     return active_users
 
 
+_TOKEN_SYNC_KEYS = frozenset({
+    "is_pro",
+    "watched_coins",
+    "custom_coins",
+    "spike_threshold_pct",
+    "auto_alerts_enabled",
+    "profile_anim",
+    "profile_bio",
+    "telegram_chat_id",
+    "telegram_username",
+    "payment_method",
+    "payment_ref",
+})
+
+
 def update_user_preferences(username: str, updates: dict[str, Any]) -> dict[str, Any] | None:
     """Update a signed-in user's watchlist, alert threshold, or Pro profile settings."""
-    db = _load_db()
     uname = username.strip().lower()
-    if uname not in db:
+    if not uname:
         return None
-    db[uname].update(updates)
-    _save_db(db)
-    return db[uname]
+    with _DB_LOCK:
+        db = _load_db()
+        if uname not in db:
+            return None
+        db[uname].update(updates)
+        if "session_token" not in updates and str(db[uname].get("session_token") or "").strip():
+            if any(k in _TOKEN_SYNC_KEYS for k in updates):
+                db[uname]["session_token"] = issue_signed_session_token(db[uname])
+        _save_db(db)
+        return dict(db[uname])
 
 
 def add_custom_coin_to_user(
@@ -416,33 +554,43 @@ def add_custom_coin_to_user(
     symbol: str,
 ) -> dict[str, Any] | None:
     """Save a custom cryptocurrency beyond the 12 mainstream coins to the user's profile."""
-    db = _load_db()
     uname = username.strip().lower()
-    if uname not in db:
+    clean_cid = str(coin_id or "").strip()
+    clean_sym = str(symbol or "").strip().upper()
+    clean_name = str(name or clean_cid).strip()
+    if not clean_cid or not clean_sym:
         return None
-    custom = dict(db[uname].get("custom_coins") or {})
-    if coin_id not in MAINSTREAM_COINS:
-        custom[coin_id] = {"name": name.strip(), "symbol": symbol.strip().upper()}
-    db[uname]["custom_coins"] = custom
-    _save_db(db)
-    sync_custom_coins(custom)
-    return db[uname]
+    with _DB_LOCK:
+        db = _load_db()
+        if uname not in db:
+            return None
+        custom = dict(db[uname].get("custom_coins") or {})
+        if clean_cid not in MAINSTREAM_COINS:
+            custom[clean_cid] = {"name": clean_name, "symbol": clean_sym}
+        db[uname]["custom_coins"] = custom
+        if str(db[uname].get("session_token") or "").strip():
+            db[uname]["session_token"] = issue_signed_session_token(db[uname])
+        _save_db(db)
+        sync_custom_coins(custom)
+        return dict(db[uname])
 
 
 def remove_custom_coin_from_user(username: str, coin_id: str) -> dict[str, Any] | None:
     """Remove a saved custom cryptocurrency from the user's profile."""
-    db = _load_db()
     uname = username.strip().lower()
-    if uname not in db:
-        return None
-    custom = dict(db[uname].get("custom_coins") or {})
-    custom.pop(coin_id, None)
-    db[uname]["custom_coins"] = custom
-    watched = [c for c in db[uname].get("watched_coins", []) if c != coin_id]
-    db[uname]["watched_coins"] = watched or ["bitcoin"]
-    _save_db(db)
-    sync_custom_coins(custom)
-    return db[uname]
+    with _DB_LOCK:
+        db = _load_db()
+        if uname not in db:
+            return None
+        custom = dict(db[uname].get("custom_coins") or {})
+        custom.pop(coin_id, None)
+        db[uname]["custom_coins"] = custom
+        watched = [c for c in db[uname].get("watched_coins", []) if c != coin_id]
+        db[uname]["watched_coins"] = watched or ["bitcoin"]
+        if str(db[uname].get("session_token") or "").strip():
+            db[uname]["session_token"] = issue_signed_session_token(db[uname])
+        _save_db(db)
+        return dict(db[uname])
 
 
 def is_payment_ref_used(payment_ref: str) -> bool:

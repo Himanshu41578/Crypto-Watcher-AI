@@ -63,10 +63,16 @@ def analyze_market_data(df: pd.DataFrame, contamination: float = 0.04) -> tuple[
     Returns:
         (enriched_df, summary_dict)
     """
-    if df.empty or len(df) < 12:
+    if df is None or df.empty:
         raise ValueError("Need at least 12 data points to run anomaly detection.")
 
-    out = df.copy().sort_values("timestamp").reset_index(drop=True)
+    out = df.copy()
+    out["price"] = pd.to_numeric(out["price"], errors="coerce")
+    out["volume"] = pd.to_numeric(out.get("volume", 0.0), errors="coerce").fillna(0.0)
+    out = out.dropna(subset=["price"])
+    out = out[out["price"] > 0].sort_values("timestamp").reset_index(drop=True)
+    if len(out) < 12:
+        raise ValueError("Need at least 12 data points to run anomaly detection.")
 
     # 1. Statistical & technical features
     out["return_pct"] = out["price"].pct_change().fillna(0.0) * 100.0
