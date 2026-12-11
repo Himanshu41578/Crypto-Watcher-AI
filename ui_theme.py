@@ -197,6 +197,18 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         padding-bottom: 2rem !important;
         overflow: visible !important;
     }}
+    .st-key-cw_bridge_slot {{
+        position: fixed !important;
+        left: -9999px !important;
+        top: 0 !important;
+        width: 1px !important;
+        height: 1px !important;
+        overflow: hidden !important;
+        opacity: 0 !important;
+        pointer-events: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }}
     .st-key-top_header_row {{
         position: sticky !important;
         top: 0.45rem !important;

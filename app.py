@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager, nullcontext
@@ -258,6 +259,7 @@ def build_easy_2d_chart(
             height=410,
             margin={"l": 14, "r": 14, "t": 18, "b": 14},
             xaxis_rangeslider_visible=False,
+            uirevision=f"{coin_name}_{symbol}_candlestick",
             legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "right", "x": 1.0},
             hovermode="x unified",
         )
@@ -360,6 +362,7 @@ def build_easy_2d_chart(
         plot_bgcolor="#101216",
         height=340,
         margin={"l": 10, "r": 12, "t": 10, "b": 10},
+        uirevision=f"{coin_name}_{symbol}_2d",
         showlegend=True,
         legend={
             "orientation": "h",
@@ -370,6 +373,7 @@ def build_easy_2d_chart(
             "font": {"size": 11, "color": "#9CA3AF"},
         },
         hovermode="x unified",
+        uirevision=f"all_coins_{active_coin}_{days_window}",
         hoverlabel={
             "bgcolor": "#181B22",
             "bordercolor": "rgba(255, 255, 255, 0.16)",
@@ -447,6 +451,7 @@ def build_all_coins_chart(comp_df: pd.DataFrame, active_coin: str, days_window: 
         margin={"l": 14, "r": 14, "t": 44, "b": 14},
         yaxis_title="% Change Since Start",
         hovermode="x unified",
+        uirevision=f"all_coins_{active_coin}_{days_window}",
         hoverlabel={
             "bgcolor": "#181B22",
             "bordercolor": "rgba(255, 255, 255, 0.16)",
@@ -468,6 +473,54 @@ def build_all_coins_chart(comp_df: pd.DataFrame, active_coin: str, days_window: 
     return fig
 
 
+def _anchor_live_chart_df(analyzed_df: pd.DataFrame, current_price: float) -> pd.DataFrame:
+    """Update or extend the latest chart point with the live spot price so the graph moves in real time."""
+    if analyzed_df.empty or current_price <= 0:
+        return analyzed_df
+    live_df = analyzed_df.copy()
+    last_idx = live_df.index[-1]
+    last_ts = pd.to_datetime(live_df.loc[last_idx, "timestamp"], utc=True)
+    now_ts = pd.Timestamp.now(tz="UTC")
+
+    if (now_ts - last_ts).total_seconds() >= 900:
+        new_row = live_df.loc[last_idx].copy()
+        prev_price = float(live_df.loc[last_idx, "close"]) or current_price
+        new_row["timestamp"] = now_ts
+        new_row["open"] = prev_price
+        new_row["close"] = current_price
+        new_row["price"] = current_price
+        new_row["high"] = max(prev_price, current_price)
+        new_row["low"] = min(prev_price, current_price)
+        new_row["is_anomaly"] = False
+        live_df = pd.concat([live_df, pd.DataFrame([new_row])], ignore_index=True)
+    else:
+        live_df.loc[last_idx, "price"] = current_price
+        live_df.loc[last_idx, "close"] = current_price
+        if "high" in live_df.columns:
+            live_df.loc[last_idx, "high"] = max(float(live_df.loc[last_idx, "high"]), current_price)
+        if "low" in live_df.columns:
+            live_df.loc[last_idx, "low"] = min(float(live_df.loc[last_idx, "low"]), current_price)
+    return live_df
+
+
+def _anchor_live_comparison_df(comp_df: pd.DataFrame, overview_df: pd.DataFrame) -> pd.DataFrame:
+    """Update the final % change points of the multi-coin comparison chart from live spot prices."""
+    if comp_df.empty or overview_df.empty:
+        return comp_df
+    out = comp_df.copy()
+    live_rows = overview_df[overview_df["is_live"] == True] if "is_live" in overview_df.columns else overview_df
+    price_map = {str(r["coin_id"]): float(r["current_price"]) for _, r in live_rows.iterrows() if float(r["current_price"] or 0) > 0}
+    for cid, live_p in price_map.items():
+        sub = out[out["coin_id"] == cid]
+        if sub.empty:
+            continue
+        base_p = float(sub["price"].iloc[0]) or 1.0
+        last_i = sub.index[-1]
+        out.loc[last_i, "price"] = live_p
+        out.loc[last_i, "pct_change"] = ((live_p - base_p) / base_p) * 100.0
+    return out
+
+
 def _render_telemetry_strip(
     coin_id: str,
     days_window: int,
@@ -476,6 +529,7 @@ def _render_telemetry_strip(
     stats: dict[str, object],
     coin_meta: dict[str, object],
     refresh_live_price: bool = False,
+    live_override: tuple[float, float, float] | None = None,
 ) -> None:
     """Render the 4-column unified telemetry strip with inline 24h SVG sparklines."""
     safe_id = "".join(ch if ch.isalnum() else "_" for ch in coin_id)
@@ -483,7 +537,9 @@ def _render_telemetry_strip(
     change_24h = float(coin_meta["change_24h"])
     volume_24h = float(coin_meta["volume_24h"])
 
-    if refresh_live_price:
+    if live_override is not None:
+        current_price, change_24h, volume_24h = live_override
+    elif refresh_live_price:
         overview_df, ov_source = fetch_market_overview(force_refresh=True)
         if ov_source.startswith("Live"):
             matched = overview_df[overview_df["coin_id"] == coin_id]
@@ -627,69 +683,139 @@ def _get_browser_cookie_session() -> str:
         return ""
 
 
-def _render_browser_session_sync(token: str = "", clear: bool = False) -> None:
-    """Persist or restore this browser's own session token via cookie + localStorage (never shared across users)."""
-    if clear:
-        js = """
-        <script>
-        try {
-          const w = window.parent || window;
-          w.localStorage.removeItem('cw_session');
-          w.sessionStorage.removeItem('cw_tried');
-          w.document.cookie = 'cw_session=; path=/; max-age=0; SameSite=Lax';
-        } catch (e) {}
-        </script>
-        """
-        components.html(js, height=0)
-        return
+_SESSION_BRIDGE_HTML = """<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  html, body { margin: 0; padding: 0; height: 0; overflow: hidden; background: transparent; }
+</style>
+</head>
+<body>
+<script>
+(function() {
+  function sendMsg(type, data) {
+    var payload = Object.assign({ isStreamlitMessage: true, type: type }, data || {});
+    window.parent.postMessage(payload, "*");
+  }
 
-    tok_clean = str(token or "").strip()
-    if tok_clean:
-        tok_js = json.dumps(tok_clean)
-        js = f"""
-        <script>
-        try {{
-          const w = window.parent || window;
-          const tok = {tok_js};
-          w.localStorage.setItem('cw_session', tok);
-          w.sessionStorage.removeItem('cw_tried');
-          w.document.cookie = 'cw_session=' + encodeURIComponent(tok) + '; path=/; max-age=2592000; SameSite=Lax';
-        }} catch (e) {{}}
-        </script>
-        """
-        components.html(js, height=0)
-        return
+  function readCookieFrom(doc, name) {
+    try {
+      var pairs = (doc.cookie || "").split(";");
+      for (var i = 0; i < pairs.length; i++) {
+        var part = pairs[i].trim();
+        if (part.indexOf(name + "=") === 0) {
+          return decodeURIComponent(part.slice(name.length + 1));
+        }
+      }
+    } catch (e) {}
+    return "";
+  }
 
-    # Signed-out fallback: if browser cookie wasn't attached yet but localStorage holds this user's token, restore once
-    js = f"""
-    <script>
-    try {{
-      const w = window.parent || window;
-      const params = new URLSearchParams(w.location.search);
-      if (!params.get('session')) {{
-        const saved = w.localStorage.getItem('cw_session');
-        if (saved && w.sessionStorage.getItem('cw_tried') !== saved) {{
-          w.sessionStorage.setItem('cw_tried', saved);
-          w.document.cookie = 'cw_session=' + encodeURIComponent(saved) + '; path=/; max-age=2592000; SameSite=Lax';
-          if (!w.document.getElementById('cwRestoreOverlay')) {{
-            const s = w.document.createElement('script');
-            s.type = 'module';
-            s.src = 'https://unpkg.com/@lottiefiles/dotlottie-wc@0.8.11/dist/dotlottie-wc.js';
-            w.document.head.appendChild(s);
-            const ov = w.document.createElement('div');
-            ov.id = 'cwRestoreOverlay';
-            ov.style.cssText = 'position:fixed;inset:0;z-index:2000000;background:rgba(6,7,11,0.92);backdrop-filter:blur(12px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:#E2E8F8;font-family:Space Grotesk,sans-serif;font-weight:600;font-size:1rem;';
-            ov.innerHTML = '<dotlottie-wc src="{LOTTIE_LOADER_URL}" autoplay loop style="width:140px;height:140px;"></dotlottie-wc><div>Hang tight, we are loading your preferences!</div>';
-            w.document.body.appendChild(ov);
-          }}
-          params.set('session', saved);
-          w.location.replace(w.location.pathname + '?' + params.toString() + w.location.hash);
-        }}
-      }}
-    }} catch (e) {{}}
-    </script>
-    """
-    components.html(js, height=0)
+  function readToken() {
+    var tok = "";
+    try { tok = window.localStorage.getItem("cw_session") || ""; } catch (e) {}
+    if (!tok) tok = readCookieFrom(document, "cw_session");
+    if (!tok) {
+      try { tok = window.parent.localStorage.getItem("cw_session") || ""; } catch (e) {}
+    }
+    if (!tok) {
+      try { tok = readCookieFrom(window.parent.document, "cw_session"); } catch (e) {}
+    }
+    return (tok || "").trim();
+  }
+
+  function writeToken(tok) {
+    var attrs = "; path=/; max-age=2592000; SameSite=Lax" + (window.location.protocol === "https:" ? "; Secure" : "");
+    var encoded = encodeURIComponent(tok);
+    try { window.localStorage.setItem("cw_session", tok); } catch (e) {}
+    try { document.cookie = "cw_session=" + encoded + attrs; } catch (e) {}
+    try { window.parent.localStorage.setItem("cw_session", tok); } catch (e) {}
+    try { window.parent.document.cookie = "cw_session=" + encoded + attrs; } catch (e) {}
+  }
+
+  function clearToken() {
+    var expired = "; path=/; max-age=0; SameSite=Lax" + (window.location.protocol === "https:" ? "; Secure" : "");
+    try { window.localStorage.removeItem("cw_session"); } catch (e) {}
+    try { window.sessionStorage.removeItem("cw_bridge_sent"); } catch (e) {}
+    try { document.cookie = "cw_session=" + expired; } catch (e) {}
+    try { window.parent.localStorage.removeItem("cw_session"); } catch (e) {}
+    try { window.parent.sessionStorage.removeItem("cw_bridge_sent"); } catch (e) {}
+    try { window.parent.document.cookie = "cw_session=" + expired; } catch (e) {}
+  }
+
+  var lastEmitted = "";
+  window.addEventListener("message", function(event) {
+    if (!event.data || event.data.type !== "streamlit:render") return;
+    var args = event.data.args || {};
+    var action = args.action || "read";
+
+    if (action === "clear") {
+      clearToken();
+      lastEmitted = "";
+      sendMsg("streamlit:setFrameHeight", { height: 0 });
+      return;
+    }
+
+    if (action === "save" && args.token) {
+      writeToken(String(args.token));
+      try { window.sessionStorage.removeItem("cw_bridge_sent"); } catch (e) {}
+      lastEmitted = String(args.token);
+      sendMsg("streamlit:setFrameHeight", { height: 0 });
+      return;
+    }
+
+    if (action === "read") {
+      var saved = readToken();
+      var alreadySent = "";
+      try { alreadySent = window.sessionStorage.getItem("cw_bridge_sent") || ""; } catch (e) {}
+      if (saved && saved !== lastEmitted && saved !== alreadySent) {
+        lastEmitted = saved;
+        try { window.sessionStorage.setItem("cw_bridge_sent", saved); } catch (e) {}
+        sendMsg("streamlit:setComponentValue", { value: { token: saved }, dataType: "json" });
+      }
+      sendMsg("streamlit:setFrameHeight", { height: 0 });
+    }
+  });
+
+  sendMsg("streamlit:componentReady", { apiVersion: 1 });
+  sendMsg("streamlit:setFrameHeight", { height: 0 });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+@st.cache_resource
+def _get_session_bridge_component():
+    """Serve a real same-origin bidirectional component so cookies & localStorage never hit srcdoc restrictions."""
+    candidates = [
+        Path(__file__).with_name("_cw_session_bridge"),
+        Path(tempfile.gettempdir()) / "_cw_session_bridge",
+    ]
+    for target_dir in candidates:
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            idx = target_dir / "index.html"
+            if not idx.exists() or idx.read_text(encoding="utf-8") != _SESSION_BRIDGE_HTML:
+                idx.write_text(_SESSION_BRIDGE_HTML, encoding="utf-8")
+            return components.declare_component("cw_session_bridge", path=str(target_dir))
+        except Exception:
+            continue
+    return None
+
+
+def _run_session_bridge(action: str, token: str = "") -> str:
+    """Invoke the same-origin session bridge and return any restored browser token."""
+    bridge = _get_session_bridge_component()
+    if bridge is None:
+        return ""
+    with st.container(key="cw_bridge_slot"):
+        val = bridge(action=action, token=token, key="cw_session_bridge", default=None)
+    if isinstance(val, dict):
+        return str(val.get("token") or "").strip()
+    return ""
 
 
 def _perform_sign_out(user: dict[str, object] | None) -> None:
@@ -703,6 +829,8 @@ def _perform_sign_out(user: dict[str, object] | None) -> None:
         "show_add_currency_dialog",
         "pending_otp",
         "pending_selected_coin",
+        "cw_session_bridge",
+        "cw_rejected_bridge_tok",
     ):
         st.session_state.pop(k, None)
     for k in [k for k in list(st.session_state.keys()) if str(k).startswith(("pro_anim_select_", "pro_bio_input_"))]:
@@ -1576,7 +1704,7 @@ def main() -> None:
         # Never allow shared server-wide disk auto-login on multi-user public/cloud deployments
         clear_active_local_session()
 
-    # Restore signed-in session from THIS browser's ?session= token or private browser cookie (or .active_session.json on localhost)
+    # Restore signed-in session from ?session=, private browser cookie, localStorage bridge (or localhost file)
     clear_browser_session = bool(st.session_state.pop("cw_clear_browser_session", False))
     if not st.session_state.get("current_user") and not clear_browser_session:
         url_token = st.query_params.get("session", "")
@@ -1615,6 +1743,28 @@ def main() -> None:
                 st.session_state["current_user"] = curr_u
         if tok_now and st.query_params.get("session") != tok_now:
             st.query_params["session"] = tok_now
+
+    # Bidirectional same-origin bridge keeps cookie + localStorage synced across tab closes & 6h+ cloud sleeps
+    if clear_browser_session:
+        _run_session_bridge("clear")
+    elif st.session_state.get("current_user"):
+        _run_session_bridge("save", str(st.session_state["current_user"].get("session_token") or ""))
+    else:
+        bridge_tok = _run_session_bridge("read")
+        rejected_tok = st.session_state.get("cw_rejected_bridge_tok")
+        if bridge_tok and bridge_tok != rejected_tok:
+            restored = get_user_by_session_token(bridge_tok)
+            if restored:
+                st.session_state["current_user"] = restored
+                if restored.get("session_token"):
+                    st.query_params["session"] = str(restored["session_token"])
+                if is_local_host:
+                    save_active_local_session(str(restored["username"]), str(restored["session_token"]))
+                st.rerun()
+            else:
+                st.session_state["cw_rejected_bridge_tok"] = bridge_tok
+                st.session_state["cw_clear_browser_session"] = True
+                st.rerun()
 
     user = st.session_state.get("current_user")
     user_custom_coins = dict(user.get("custom_coins") or {}) if user else {}
@@ -1682,21 +1832,9 @@ def main() -> None:
     # Dedicated Routes
     if st.session_state["view_mode"] == "auth":
         _render_auth_page()
-        if clear_browser_session:
-            _render_browser_session_sync(clear=True)
-        elif user and user.get("session_token"):
-            _render_browser_session_sync(token=str(user["session_token"]))
-        else:
-            _render_browser_session_sync()
         return
     if st.session_state["view_mode"] == "upgrade":
         _render_upgrade_page()
-        if clear_browser_session:
-            _render_browser_session_sync(clear=True)
-        elif user and user.get("session_token"):
-            _render_browser_session_sync(token=str(user["session_token"]))
-        else:
-            _render_browser_session_sync()
         return
 
     # Prompt newly logged-in user to select 1-5 coins & send instant Telegram spike summary
@@ -1754,7 +1892,7 @@ def main() -> None:
             st.session_state["show_add_currency_dialog"] = True
             st.rerun()
         days_window = st.slider("Lookback Window (Days)", min_value=7, max_value=30, value=30, step=1)
-        live_auto = st.toggle("Auto-refresh metrics (20s)", value=True)
+        live_auto = st.toggle("Auto-refresh live chart & metrics (20s)", value=True)
         force_refresh = st.button("🔄 Refresh Market Data", use_container_width=True)
         if force_refresh:
             clear_cache()
@@ -1833,70 +1971,94 @@ def main() -> None:
                 st.rerun()
 
     active_graph_mode = st.session_state["graph_mode"]
-    with st.container(border=True):
-        c_pct = float(coin_meta["change_24h"])
-        badge_bg = "rgba(34, 197, 94, 0.14)" if c_pct >= 0 else "rgba(239, 68, 68, 0.14)"
-        badge_fg = "#4ADE80" if c_pct >= 0 else "#F87171"
-        arrow = "↑" if c_pct >= 0 else "↓"
-        st.markdown(
-            f"<div style='display:flex; justify-content:space-between; align-items:flex-start; "
-            f"background:#101216; padding:10px 14px 4px 14px; border-radius:12px 12px 0 0;'>"
-            f"  <div>"
-            f"    <div style='font-size:0.86rem; color:#9CA3AF; font-weight:500;'>"
-            f"      {html.escape(coin_meta['name'])} ({html.escape(coin_meta['symbol'])}) price over time"
-            f"    </div>"
-            f"    <div style='font-family:Space Grotesk,sans-serif; font-size:1.85rem; font-weight:700; color:#F9FAFB; margin-top:2px;'>"
-            f"      {html.escape(format_usd(float(coin_meta['current_price'])))}"
-            f"    </div>"
-            f"  </div>"
-            f"  <div style='display:inline-flex; align-items:center; gap:6px; background:{badge_bg}; color:{badge_fg}; "
-            f"  padding:5px 11px; border-radius:999px; font-size:0.80rem; font-weight:600; margin-top:6px;'>"
-            f"    <span>{arrow} {abs(c_pct):.1f}%</span>"
-            f"    <span style='color:#9CA3AF; font-weight:400;'>vs 24h ago</span>"
-            f"  </div>"
-            f"</div>",
-            unsafe_allow_html=True,
-        )
+    preloaded_comp_df = None
+    if active_graph_mode == "All Coins Compare":
+        with _lottie_loader(compact=True):
+            preloaded_comp_df = fetch_all_coins_comparison(days=min(days_window, 14))
 
-        if active_graph_mode == "All Coins Compare":
-            with _lottie_loader(compact=True):
-                comp_df = fetch_all_coins_comparison(days=min(days_window, 14))
-            fig = build_all_coins_chart(comp_df, active_coin=selected_coin, days_window=min(days_window, 14))
-        else:
-            fig = build_easy_2d_chart(
-                analyzed_df,
-                coin_name=coin_meta["name"],
-                symbol=coin_meta["symbol"],
-                chart_mode=active_graph_mode,
-                theme=theme,
+    def _render_live_chart_and_telemetry(refresh_live: bool) -> None:
+        live_price = float(coin_meta["current_price"])
+        live_ch24 = float(coin_meta["change_24h"])
+        live_vol24 = float(coin_meta["volume_24h"])
+        live_df = analyzed_df
+        comp_df_live = preloaded_comp_df
+
+        if refresh_live:
+            try:
+                ov_df_live, ov_src_live = fetch_market_overview(force_refresh=True)
+                if ov_src_live.startswith("Live"):
+                    matched = ov_df_live[ov_df_live["coin_id"] == selected_coin]
+                    if not matched.empty and bool(matched.iloc[0].get("is_live", True)):
+                        row = matched.iloc[0]
+                        cand_p = float(row["current_price"] or 0.0)
+                        if cand_p > 0:
+                            live_price = cand_p
+                            live_ch24 = float(row["change_24h"] or 0.0)
+                            live_vol24 = float(row["volume_24h"] or 0.0)
+                            live_df = _anchor_live_chart_df(analyzed_df, live_price)
+                    if active_graph_mode == "All Coins Compare":
+                        comp_base = comp_df_live if comp_df_live is not None else fetch_all_coins_comparison(days=min(days_window, 14))
+                        comp_df_live = _anchor_live_comparison_df(comp_base, ov_df_live)
+            except Exception:
+                pass
+
+        with st.container(border=True):
+            badge_bg = "rgba(34, 197, 94, 0.14)" if live_ch24 >= 0 else "rgba(239, 68, 68, 0.14)"
+            badge_fg = "#4ADE80" if live_ch24 >= 0 else "#F87171"
+            arrow = "↑" if live_ch24 >= 0 else "↓"
+            st.markdown(
+                f"<div style='display:flex; justify-content:space-between; align-items:flex-start; "
+                f"background:#101216; padding:10px 14px 4px 14px; border-radius:12px 12px 0 0;'>"
+                f"  <div>"
+                f"    <div style='font-size:0.86rem; color:#9CA3AF; font-weight:500;'>"
+                f"      {html.escape(coin_meta['name'])} ({html.escape(coin_meta['symbol'])}) price over time"
+                f"    </div>"
+                f"    <div style='font-family:Space Grotesk,sans-serif; font-size:1.85rem; font-weight:700; color:#F9FAFB; margin-top:2px;'>"
+                f"      {html.escape(format_usd(live_price))}"
+                f"    </div>"
+                f"  </div>"
+                f"  <div style='display:inline-flex; align-items:center; gap:6px; background:{badge_bg}; color:{badge_fg}; "
+                f"  padding:5px 11px; border-radius:999px; font-size:0.80rem; font-weight:600; margin-top:6px;'>"
+                f"    <span>{arrow} {abs(live_ch24):.1f}%</span>"
+                f"    <span style='color:#9CA3AF; font-weight:400;'>vs 24h ago</span>"
+                f"  </div>"
+                f"</div>",
+                unsafe_allow_html=True,
             )
-        st.plotly_chart(fig, use_container_width=True)
 
-    # 4. BELOW GRAPH: Live Price, 24h Trading Volume, Momentum & Anomaly Score Telemetry Strip
-    if live_auto and hasattr(st, "fragment"):
-        @st.fragment(run_every=20)
-        def _live_strip_fragment() -> None:
-            _render_telemetry_strip(
-                selected_coin,
-                days_window,
-                theme,
-                analyzed_df,
-                stats,
-                coin_meta,
-                refresh_live_price=True,
-            )
+            if active_graph_mode == "All Coins Compare":
+                comp_to_plot = comp_df_live if comp_df_live is not None else fetch_all_coins_comparison(days=min(days_window, 14))
+                fig = build_all_coins_chart(comp_to_plot, active_coin=selected_coin, days_window=min(days_window, 14))
+            else:
+                fig = build_easy_2d_chart(
+                    live_df,
+                    coin_name=coin_meta["name"],
+                    symbol=coin_meta["symbol"],
+                    chart_mode=active_graph_mode,
+                    theme=theme,
+                )
+            st.plotly_chart(fig, use_container_width=True, key=f"live_chart_{safe_id}_{active_graph_mode}")
 
-        _live_strip_fragment()
-    else:
         _render_telemetry_strip(
             selected_coin,
             days_window,
             theme,
-            analyzed_df,
+            live_df,
             stats,
             coin_meta,
             refresh_live_price=False,
+            live_override=(live_price, live_ch24, live_vol24),
         )
+
+    # Live Chart + Telemetry Strip move together every 20s when Auto-refresh is ON
+    if live_auto and hasattr(st, "fragment"):
+        @st.fragment(run_every=20)
+        def _live_market_fragment() -> None:
+            _render_live_chart_and_telemetry(refresh_live=True)
+
+        _live_market_fragment()
+    else:
+        _render_live_chart_and_telemetry(refresh_live=False)
 
     # 5. Pro ($9.99/mo) AI Horizon Price Predictions (1h, 2h, 6h, 12h)
     st.markdown("#### 🔮 AI Short-Horizon Predictions — Next 1, 2, 6 & 12 Hours")
@@ -2098,13 +2260,6 @@ def main() -> None:
         "</div>",
         unsafe_allow_html=True,
     )
-
-    if clear_browser_session:
-        _render_browser_session_sync(clear=True)
-    elif user and user.get("session_token"):
-        _render_browser_session_sync(token=str(user["session_token"]))
-    else:
-        _render_browser_session_sync()
 
 
 if __name__ == "__main__":
