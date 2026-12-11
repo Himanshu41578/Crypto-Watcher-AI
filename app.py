@@ -373,7 +373,6 @@ def build_easy_2d_chart(
             "font": {"size": 11, "color": "#9CA3AF"},
         },
         hovermode="x unified",
-        uirevision=f"all_coins_{active_coin}_{days_window}",
         hoverlabel={
             "bgcolor": "#181B22",
             "bordercolor": "rgba(255, 255, 255, 0.16)",
