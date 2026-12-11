@@ -336,6 +336,11 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
+def is_history_cached(coin_id: str, days: int = 30) -> bool:
+    """Return True if a coin's history is already warm in cache (for flicker-free UI loaders)."""
+    return _get_cached(("history", coin_id, int(days)), HISTORY_CACHE_TTL) is not None
+
+
 def _build_ohlc_from_prices(df: pd.DataFrame, volatility: float, seed: int) -> pd.DataFrame:
     """Derive clean hourly OHLC candles from spot prices when a provider omits OHLC."""
     out = df.copy()

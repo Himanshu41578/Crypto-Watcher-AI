@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
@@ -57,6 +58,7 @@ from data_fetcher import (
     generate_mock_history,
     get_active_catalog,
     get_coin_options,
+    is_history_cached,
     price_decimals,
     search_public_coins,
     sync_custom_coins,
@@ -68,9 +70,11 @@ from payment_verifier import (
 from telegram_bot import get_bot_status, start_bot_listener
 from ui_theme import (
     COIN_THEMES,
+    LOTTIE_LOADER_URL,
     build_animated_profile_html,
     build_coin_hero_canvas,
     build_global_css,
+    build_lottie_loader_html,
     build_sparkle_burst_html,
     build_svg_sparkline,
     get_coin_theme,
@@ -598,6 +602,22 @@ def _render_support_block() -> None:
     )
 
 
+@contextmanager
+def _lottie_loader(
+    message: str = "Hang tight, we are loading your preferences!",
+    compact: bool = False,
+):
+    """Display the custom Lottie animation + caption while an operation loads, then clear it."""
+    slot = st.empty()
+    height_px = 164 if compact else 208
+    with slot:
+        components.html(build_lottie_loader_html(message=message, compact=compact), height=height_px)
+    try:
+        yield
+    finally:
+        slot.empty()
+
+
 def _get_browser_cookie_session() -> str:
     """Read this browser's private cw_session cookie safely across closed tabs & restarts."""
     try:
@@ -641,21 +661,32 @@ def _render_browser_session_sync(token: str = "", clear: bool = False) -> None:
         return
 
     # Signed-out fallback: if browser cookie wasn't attached yet but localStorage holds this user's token, restore once
-    js = """
+    js = f"""
     <script>
-    try {
+    try {{
       const w = window.parent || window;
       const params = new URLSearchParams(w.location.search);
-      if (!params.get('session')) {
+      if (!params.get('session')) {{
         const saved = w.localStorage.getItem('cw_session');
-        if (saved && w.sessionStorage.getItem('cw_tried') !== saved) {
+        if (saved && w.sessionStorage.getItem('cw_tried') !== saved) {{
           w.sessionStorage.setItem('cw_tried', saved);
           w.document.cookie = 'cw_session=' + encodeURIComponent(saved) + '; path=/; max-age=2592000; SameSite=Lax';
+          if (!w.document.getElementById('cwRestoreOverlay')) {{
+            const s = w.document.createElement('script');
+            s.type = 'module';
+            s.src = 'https://unpkg.com/@lottiefiles/dotlottie-wc@0.8.11/dist/dotlottie-wc.js';
+            w.document.head.appendChild(s);
+            const ov = w.document.createElement('div');
+            ov.id = 'cwRestoreOverlay';
+            ov.style.cssText = 'position:fixed;inset:0;z-index:2000000;background:rgba(6,7,11,0.92);backdrop-filter:blur(12px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:#E2E8F8;font-family:Space Grotesk,sans-serif;font-weight:600;font-size:1rem;';
+            ov.innerHTML = '<dotlottie-wc src="{LOTTIE_LOADER_URL}" autoplay loop style="width:140px;height:140px;"></dotlottie-wc><div>Hang tight, we are loading your preferences!</div>';
+            w.document.body.appendChild(ov);
+          }}
           params.set('session', saved);
           w.location.replace(w.location.pathname + '?' + params.toString() + w.location.hash);
-        }
-      }
-    } catch (e) {}
+        }}
+      }}
+    }} catch (e) {{}}
     </script>
     """
     components.html(js, height=0)
@@ -764,7 +795,8 @@ def _render_auth_page() -> None:
                                 st.error(cred_msg)
                             else:
                                 load_dotenv(override=True)
-                                otp_info = generate_and_send_telegram_code(u_tg)
+                                with _lottie_loader(compact=True):
+                                    otp_info = generate_and_send_telegram_code(u_tg)
                                 st.session_state["pending_otp"] = {
                                     "username": u_name.strip(),
                                     "pin": u_pin.strip(),
@@ -1050,7 +1082,8 @@ def _render_account_alerts_and_pro_section(coin_meta: dict[str, object], stats: 
                 if updated:
                     st.session_state["current_user"] = updated
                     user = updated
-                    sent_real, summary_txt = send_instant_watchlist_summary(updated)
+                    with _lottie_loader(compact=True):
+                        sent_real, summary_txt = send_instant_watchlist_summary(updated)
                     st.session_state["last_instant_summary"] = (sent_real, summary_txt)
                     st.toast(
                         "Instant spike update sent to Telegram!" if sent_real else "Instant spike summary ready!",
@@ -1400,7 +1433,7 @@ def _render_upgrade_page() -> None:
                             elif is_payment_ref_used(tx_hash):
                                 st.error("This transaction hash has already been used to activate an account.")
                             else:
-                                with st.spinner(f"Verifying transaction on {eth_network}..."):
+                                with _lottie_loader(compact=True):
                                     ok, msg, details = verify_ethereum_payment(
                                         tx_hash=tx_hash,
                                         merchant_address=merchant_eth,
@@ -1739,13 +1772,15 @@ def main() -> None:
     theme = get_coin_theme(selected_coin)
     safe_id = "".join(ch if ch.isalnum() else "_" for ch in selected_coin)
 
+    needs_loader = force_refresh or not is_history_cached(selected_coin, days_window)
     try:
-        history_df, coin_meta = fetch_coin_history(
-            selected_coin,
-            days=days_window,
-            force_refresh=force_refresh,
-        )
-        analyzed_df, stats = analyze_market_data(history_df)
+        with (_lottie_loader() if needs_loader else nullcontext()):
+            history_df, coin_meta = fetch_coin_history(
+                selected_coin,
+                days=days_window,
+                force_refresh=force_refresh,
+            )
+            analyzed_df, stats = analyze_market_data(history_df)
     except Exception as exc:
         sync_custom_coins(user_custom_coins)
         fallback_df = generate_mock_history(selected_coin, days=days_window)
@@ -1824,7 +1859,8 @@ def main() -> None:
         )
 
         if active_graph_mode == "All Coins Compare":
-            comp_df = fetch_all_coins_comparison(days=min(days_window, 14))
+            with _lottie_loader(compact=True):
+                comp_df = fetch_all_coins_comparison(days=min(days_window, 14))
             fig = build_all_coins_chart(comp_df, active_coin=selected_coin, days_window=min(days_window, 14))
         else:
             fig = build_easy_2d_chart(
@@ -2018,7 +2054,7 @@ def main() -> None:
         if is_signed_in:
             active_q = st.session_state.get(q_state_key, "")
             overview_df_ai, _ = fetch_market_overview()
-            with st.spinner("Analyzing market..."):
+            with _lottie_loader(compact=True):
                 explanation, engine = generate_market_explanation(
                     coin_meta=coin_meta,
                     stats=stats,

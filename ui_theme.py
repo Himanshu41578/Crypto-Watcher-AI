@@ -1734,6 +1734,111 @@ def build_animated_profile_html(
     )
 
 
+LOTTIE_LOADER_URL = "https://lottie.host/9efa7844-0039-4a6f-9097-44b0fffc3482/0WaA1VPr1z.lottie"
+
+
+def build_lottie_loader_html(
+    message: str = "Hang tight, we are loading your preferences!",
+    compact: bool = False,
+) -> str:
+    """Render the custom LottieFiles loading animation with a sleek caption underneath."""
+    safe_msg = html.escape(message)
+    size_px = 96 if compact else 132
+    pad = "14px 16px" if compact else "20px 22px"
+    return f"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<script type="module" src="https://unpkg.com/@lottiefiles/dotlottie-wc@0.8.11/dist/dotlottie-wc.js"></script>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&display=swap');
+  * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+  html, body {{
+    background: transparent;
+    overflow: hidden;
+    font-family: 'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif;
+  }}
+  .loader-card {{
+    width: 100%;
+    padding: {pad};
+    border-radius: 18px;
+    background: radial-gradient(circle at 50% 28%, rgba(129, 140, 248, 0.14), rgba(11, 14, 24, 0.94) 72%);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    text-align: center;
+  }}
+  .anim-stage {{
+    position: relative;
+    width: {size_px}px;
+    height: {size_px}px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }}
+  .fallback-ring {{
+    position: absolute;
+    width: {int(size_px * 0.44)}px;
+    height: {int(size_px * 0.44)}px;
+    border-radius: 50%;
+    border: 3px solid rgba(148, 163, 184, 0.18);
+    border-top-color: #2DD4BF;
+    border-right-color: #818CF8;
+    animation: spin 0.9s linear infinite;
+    transition: opacity 0.25s ease;
+  }}
+  @keyframes spin {{
+    to {{ transform: rotate(360deg); }}
+  }}
+  dotlottie-wc {{
+    position: relative;
+    z-index: 2;
+    width: {size_px}px;
+    height: {size_px}px;
+    display: block;
+  }}
+  .loader-msg {{
+    font-size: {'0.88rem' if compact else '0.96rem'};
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: #E2E8F8;
+  }}
+</style>
+</head>
+<body>
+  <div class="loader-card">
+    <div class="anim-stage">
+      <div class="fallback-ring" id="fbRing"></div>
+      <dotlottie-wc
+        id="lottieEl"
+        src="{LOTTIE_LOADER_URL}"
+        autoplay
+        loop
+      ></dotlottie-wc>
+    </div>
+    <div class="loader-msg">{safe_msg}</div>
+  </div>
+  <script>
+    if (window.customElements && window.customElements.whenDefined) {{
+      window.customElements.whenDefined('dotlottie-wc').then(() => {{
+        const el = document.getElementById('lottieEl');
+        const fb = document.getElementById('fbRing');
+        if (el && fb) {{
+          el.addEventListener('load', () => {{ fb.style.opacity = '0'; }}, {{ once: true }});
+          setTimeout(() => {{ fb.style.opacity = '0'; }}, 900);
+        }}
+      }});
+    }}
+  </script>
+</body>
+</html>
+"""
+
+
 def build_sparkle_burst_html() -> str:
     """Render a brief, celebratory sparkle particle burst when opening Sign In / Sign Up."""
     return """
