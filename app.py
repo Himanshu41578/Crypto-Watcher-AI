@@ -72,6 +72,7 @@ from telegram_bot import get_bot_status, start_bot_listener
 from ui_theme import (
     COIN_THEMES,
     LOTTIE_LOADER_URL,
+    build_ai_thinking_html,
     build_animated_profile_html,
     build_coin_hero_canvas,
     build_global_css,
@@ -669,6 +670,17 @@ def _lottie_loader(
     height_px = 164 if compact else 208
     with slot:
         components.html(build_lottie_loader_html(message=message, compact=compact), height=height_px)
+    try:
+        yield
+    finally:
+        slot.empty()
+
+
+@contextmanager
+def _ai_thinking_loader():
+    """Display the dedicated 'Thinking...' animation exclusively while the Ask bot generates a reply."""
+    slot = st.empty()
+    slot.markdown(build_ai_thinking_html(), unsafe_allow_html=True)
     try:
         yield
     finally:
@@ -2242,7 +2254,7 @@ def main() -> None:
         if is_signed_in:
             active_q = st.session_state.get(q_state_key, "")
             overview_df_ai, _ = fetch_market_overview()
-            with _lottie_loader(compact=True):
+            with _ai_thinking_loader():
                 explanation, engine = generate_market_explanation(
                     coin_meta=coin_meta,
                     stats=stats,

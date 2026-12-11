@@ -618,6 +618,101 @@ def build_global_css(coin_id: str, theme: dict[str, str]) -> str:
         padding: 14px 16px;
     }}
 
+    /* Dedicated Ask Bot (AI Analyst) Thinking... animation */
+    @keyframes aiThinkOrb {{
+        0%, 100% {{ transform: scale(1) rotate(0deg); box-shadow: 0 0 10px rgba(45, 212, 191, 0.35); }}
+        50% {{ transform: scale(1.10) rotate(12deg); box-shadow: 0 0 22px rgba(129, 140, 248, 0.65); }}
+    }}
+    @keyframes aiThinkDot {{
+        0%, 60%, 100% {{ transform: translateY(0); opacity: 0.35; }}
+        30% {{ transform: translateY(-4px); opacity: 1; }}
+    }}
+    @keyframes aiThinkText {{
+        0% {{ background-position: 100% 0; }}
+        100% {{ background-position: -100% 0; }}
+    }}
+    @keyframes aiThinkSkel {{
+        0% {{ background-position: 200% 0; }}
+        100% {{ background-position: -200% 0; }}
+    }}
+    .ai-think-card {{
+        border-radius: 16px;
+        border: 1px solid rgba(129, 140, 248, 0.28);
+        background: radial-gradient(circle at 12% 18%, rgba(45, 212, 191, 0.10), rgba(11, 14, 24, 0.95) 68%);
+        padding: 16px 18px;
+        margin: 4px 0 8px 0;
+    }}
+    .ai-think-head {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 12px;
+    }}
+    .ai-think-left {{
+        display: flex;
+        align-items: center;
+        gap: 11px;
+    }}
+    .ai-think-orb {{
+        width: 30px;
+        height: 30px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #2DD4BF, #818CF8);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: #06070B;
+        font-weight: 700;
+        font-size: 0.85rem;
+        flex-shrink: 0;
+        animation: aiThinkOrb 1.6s ease-in-out infinite;
+    }}
+    .ai-think-label-wrap {{
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-family: 'Space Grotesk', sans-serif;
+        font-size: 0.95rem;
+        font-weight: 700;
+    }}
+    .ai-think-word {{
+        background: linear-gradient(90deg, #94A3B8 0%, #F8FAFC 45%, #2DD4BF 55%, #94A3B8 100%);
+        background-size: 200% 100%;
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+        animation: aiThinkText 1.8s linear infinite;
+    }}
+    .ai-think-dots {{
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding-top: 2px;
+    }}
+    .ai-think-dot {{
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        display: inline-block;
+        animation: aiThinkDot 1.2s ease-in-out infinite;
+    }}
+    .ai-think-dot.d2 {{ animation-delay: 0.16s; }}
+    .ai-think-dot.d3 {{ animation-delay: 0.32s; }}
+    .ai-think-tag {{
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 0.74rem;
+        color: #8C96B0;
+    }}
+    .ai-think-skel {{
+        height: 9px;
+        border-radius: 999px;
+        margin-top: 8px;
+        background: linear-gradient(90deg, rgba(148,163,184,0.08) 25%, rgba(129,140,248,0.20) 50%, rgba(148,163,184,0.08) 75%);
+        background-size: 200% 100%;
+        animation: aiThinkSkel 1.6s ease-in-out infinite;
+    }}
+
     /* Phone-only responsive layout (<=768px): desktop/laptop layout stays 100% untouched */
     @media (max-width: 768px) {{
         [data-testid="stMainBlockContainer"] {{
@@ -1849,6 +1944,32 @@ def build_lottie_loader_html(
 </body>
 </html>
 """
+
+
+def build_ai_thinking_html(label: str = "Thinking") -> str:
+    """Render the dedicated animated 'Thinking...' card for the AI Analyst chatbot."""
+    safe_label = html.escape(label)
+    return (
+        f"<div class='ai-think-card'>"
+        f"<div class='ai-think-head'>"
+        f"<div class='ai-think-left'>"
+        f"<div class='ai-think-orb'>✨</div>"
+        f"<div class='ai-think-label-wrap'>"
+        f"<span class='ai-think-word'>{safe_label}</span>"
+        f"<span class='ai-think-dots'>"
+        f"<span class='ai-think-dot' style='background:#2DD4BF;'></span>"
+        f"<span class='ai-think-dot d2' style='background:#818CF8;'></span>"
+        f"<span class='ai-think-dot d3' style='background:#FDE68A;'></span>"
+        f"</span>"
+        f"</div>"
+        f"</div>"
+        f"<span class='ai-think-tag'>AI Analyst</span>"
+        f"</div>"
+        f"<div class='ai-think-skel' style='width:92%; margin-top:2px;'></div>"
+        f"<div class='ai-think-skel' style='width:78%;'></div>"
+        f"<div class='ai-think-skel' style='width:60%;'></div>"
+        f"</div>"
+    )
 
 
 def build_live_chart_canvas(
