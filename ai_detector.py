@@ -235,8 +235,12 @@ def _extract_market_events(out: pd.DataFrame, max_events: int = 4) -> list[dict[
     return events
 
 
-def forecast_short_horizon(df: pd.DataFrame, stats: dict[str, Any]) -> list[dict[str, Any]]:
-    """Estimate directional probabilities over the next 1, 2, 6, and 12 hours using ML trend + RSI."""
+def forecast_short_horizon(
+    df: pd.DataFrame,
+    stats: dict[str, Any],
+    horizons: tuple[int, ...] | list[int] = (1, 2, 6, 12),
+) -> list[dict[str, Any]]:
+    """Estimate directional probabilities over the requested 1–12h horizons using ML trend + RSI."""
     from sklearn.linear_model import Ridge
 
     recent = df["price"].tail(24).astype(float).to_numpy()
@@ -262,8 +266,9 @@ def forecast_short_horizon(df: pd.DataFrame, stats: dict[str, Any]) -> list[dict
     elif rsi <= 44:
         rsi_bias = -0.08
 
+    target_hours = [max(1, min(12, int(h))) for h in horizons] or [1, 2, 6, 12]
     forecasts: list[dict[str, Any]] = []
-    for hours in (1, 2, 6, 12):
+    for hours in target_hours:
         # Dampened trend projection + RSI bias
         damp = np.sqrt(hours)
         expected_pct = (hourly_slope_pct * hours * 0.55) + (rsi_bias * damp)

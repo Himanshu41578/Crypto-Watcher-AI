@@ -7,6 +7,7 @@ Can run automatically as a background daemon inside Streamlit or standalone via:
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -154,8 +155,32 @@ def build_track_report(username: str = "", chat_id: int | None = None) -> str:
     return "\n".join(lines)
 
 
-def build_predict_report(username: str = "", chat_id: int | None = None) -> str:
-    """Build an on-demand Pro-only /predict rise/fall forecast across watched coins (3h cooldown)."""
+def _parse_predict_horizon(horizon_arg: str) -> tuple[int | None, str | None]:
+    """Parse optional hour argument (1–12) for /predict commands."""
+    raw = str(horizon_arg or "").strip()
+    if not raw:
+        return None, None
+    match = re.fullmatch(r"([+-]?\d+)\s*(?:h|hr|hrs|hour|hours)?", raw.lower())
+    if not match:
+        return None, (
+            "Invalid horizon format. Use whole hours from 1 to 12:\n"
+            "e.g. /predict 1, /predict 6, /predict 12 (or plain /predict for 1h/2h/6h/12h)."
+        )
+    hours = int(match.group(1))
+    if hours < 1 or hours > 12:
+        return None, (
+            "Please choose a prediction horizon between 1 and 12 hours "
+            "(e.g. /predict 1 up to /predict 12)."
+        )
+    return hours, None
+
+
+def build_predict_report(
+    username: str = "",
+    chat_id: int | None = None,
+    horizon_arg: str = "",
+) -> str:
+    """Build an on-demand Pro-only /predict [1-12] rise/fall forecast across watched coins (3h cooldown)."""
     with _ALERT_LOCK:
         user = get_user_by_telegram(username=username, chat_id=chat_id)
         if not user:
@@ -170,6 +195,10 @@ def build_predict_report(username: str = "", chat_id: int | None = None) -> str:
                 "Free accounts include /track and spike/drop alerts only — upgrade via Ethereum checkout "
                 "in the app to unlock on-demand AI rise/fall predictions!"
             )
+
+        target_hours, parse_err = _parse_predict_horizon(horizon_arg)
+        if parse_err:
+            return parse_err
 
         now_ts = time.time()
         last_pred_ts = float(user.get("last_predict_ts") or 0.0)
@@ -194,13 +223,20 @@ def build_predict_report(username: str = "", chat_id: int | None = None) -> str:
                 f"You haven't selected any watched coins yet! Pick 1–{max_coins} coins in your Crypto Watcher AI profile first."
             )
 
-        compact_mode = len(watched) > 5
+        # Pre-warm market overview once so parallel coin workers share cached prices cleanly
+        try:
+            fetch_market_overview()
+        except Exception:
+            pass
+
+        horizons = (target_hours,) if target_hours is not None else (1, 2, 6, 12)
+        compact_mode = len(watched) > 5 and target_hours is None
 
         def _predict_one(cid: str) -> str | None:
             try:
-                df, meta = fetch_coin_history(cid, days=14)
+                df, meta = fetch_coin_history(cid, days=7)
                 an, st_dict = analyze_market_data(df)
-                forecasts = forecast_short_horizon(an, st_dict)
+                forecasts = forecast_short_horizon(an, st_dict, horizons=horizons)
                 price = float(meta["current_price"])
                 ch24 = float(meta["change_24h"])
 
@@ -235,7 +271,7 @@ def build_predict_report(username: str = "", chat_id: int | None = None) -> str:
             except Exception:
                 return None
 
-        with ThreadPoolExecutor(max_workers=min(6, len(watched))) as pool:
+        with ThreadPoolExecutor(max_workers=min(12, len(watched))) as pool:
             coin_blocks = [res for res in pool.map(_predict_one, watched) if res]
 
         if not coin_blocks:
@@ -244,8 +280,9 @@ def build_predict_report(username: str = "", chat_id: int | None = None) -> str:
         if user.get("username"):
             update_user_preferences(str(user["username"]), {"last_predict_ts": now_ts})
 
+        horizon_label = f"NEXT {target_hours}H" if target_hours is not None else "1H / 2H / 6H / 12H"
         header = (
-            f"🔮 PRO AI PRICE PREDICTIONS ({user['display_name']})\n"
+            f"🔮 PRO AI PRICE PREDICTIONS — {horizon_label} ({user['display_name']})\n"
             f"Selected Watchlist ({len(coin_blocks)} coin{'s' if len(coin_blocks) != 1 else ''}) · Next /predict in 3 hours\n"
         )
         footer = (
@@ -255,7 +292,13 @@ def build_predict_report(username: str = "", chat_id: int | None = None) -> str:
         return header + "\n" + "\n\n".join(coin_blocks) + "\n" + footer
 
 
-def _handle_command(bot_token: str, chat_id: int, uname: str, cmd: str) -> None:
+def _handle_command(
+    bot_token: str,
+    chat_id: int,
+    uname: str,
+    cmd: str,
+    arg_text: str = "",
+) -> None:
     """Process one Telegram bot command safely in its own try/except."""
     try:
         if cmd == "/start":
@@ -264,7 +307,7 @@ def _handle_command(bot_token: str, chat_id: int, uname: str, cmd: str) -> None:
             report = build_track_report(username=uname, chat_id=chat_id)
             _send_message(bot_token, chat_id, report)
         elif cmd == "/predict":
-            report = build_predict_report(username=uname, chat_id=chat_id)
+            report = build_predict_report(username=uname, chat_id=chat_id, horizon_arg=arg_text)
             _send_message(bot_token, chat_id, report)
         elif cmd == "/help":
             _send_message(
@@ -273,7 +316,7 @@ def _handle_command(bot_token: str, chat_id: int, uname: str, cmd: str) -> None:
                 "Available commands:\n"
                 "/start — Link your Telegram account\n"
                 "/track — Show all live prices, drops & spikes right now\n"
-                "/predict — Pro AI rise/fall predictions for your watched coins (3h cooldown)",
+                "/predict [1-12] — Pro AI rise/fall predictions for 1–12h (e.g. /predict 1, /predict 12; 3h cooldown)",
             )
     except Exception as exc:
         _send_message(bot_token, chat_id, f"Could not fetch live prices right now ({type(exc).__name__}).")
@@ -546,10 +589,16 @@ def _poll_loop() -> None:
                         continue
 
                     if text.startswith("/"):
-                        cmd = text.split()[0].split("@")[0].lower()
+                        parts = text.split(maxsplit=1)
+                        cmd = parts[0].split("@")[0].lower()
+                        arg_text = parts[1].strip() if len(parts) > 1 else ""
+                        shorthand = re.fullmatch(r"/predict([+-]?\d+[a-z]*)", cmd)
+                        if shorthand and not arg_text:
+                            cmd = "/predict"
+                            arg_text = shorthand.group(1)
                         threading.Thread(
                             target=_handle_command,
-                            args=(bot_token, int(chat_id), uname, cmd),
+                            args=(bot_token, int(chat_id), uname, cmd, arg_text),
                             daemon=True,
                         ).start()
 

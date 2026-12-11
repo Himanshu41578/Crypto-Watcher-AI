@@ -6,6 +6,7 @@ import html
 import importlib
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -795,8 +796,8 @@ def _render_auth_page() -> None:
             st.caption("Built to stand out at the school showcase — calm preview of Pro capabilities:")
             st.markdown(
                 """
-                - **🔮 AI Short-Horizon Predictions (`1h / 2h / 6h / 12h`) + Telegram `/predict`**  
-                  Probabilistic rise/fall outlook phrased in plain English (*"Highly likely chance to rise/dip"*) with confidence `%`, price range, and Pro-only `/predict` command (3h cooldown).
+                - **🔮 AI Short-Horizon Predictions (`1h / 2h / 6h / 12h`) + Telegram `/predict [1-12]`**  
+                  Probabilistic rise/fall outlook phrased in plain English (*"Highly likely chance to rise/dip"*) with confidence `%`, price range, and Pro-only `/predict` (e.g. `/predict 1` to `/predict 12`, 3h cooldown).
                 - **📊 Watch Up to 12 Coins (vs. 4 on Standard)**  
                   Standard accounts track up to **4 coins**; Pro unlocks watching, Telegram alerts, and AI predictions for **up to 12 coins** at once!
                 - **🎨 Custom Animated Profile Frames (Pro-Only)**  
@@ -1191,8 +1192,8 @@ def _render_upgrade_page() -> None:
             f"Standard accounts can watch up to {FREE_WATCH_LIMIT} coins; Pro unlocks monitoring, Telegram alerts, and AI predictions on up to {PRO_WATCH_LIMIT} coins!",
         ),
         (
-            "AI Short-Horizon Predictions (1h, 2h, 6h, 12h) + Telegram /predict",
-            "Get directional rise/fall probability outlooks phrased clearly with confidence %, estimated price ranges, and Pro-only Telegram /predict (3h cooldown).",
+            "AI Short-Horizon Predictions (1h, 2h, 6h, 12h) + Telegram /predict [1-12]",
+            "Get directional rise/fall probability outlooks phrased clearly with confidence %, estimated price ranges, and Pro-only Telegram /predict (e.g. /predict 1 or /predict 12, 3h cooldown).",
         ),
         (
             "Custom Animated Profile Frames",
@@ -1247,15 +1248,18 @@ def _render_upgrade_page() -> None:
                 paypal_url = os.getenv("PAYPAL_ME_URL", "").strip()
 
                 eth_amt = 0.0030
+                eth_price_usd = 0.0
                 eth_amount_str = "~0.0030 ETH"
                 try:
                     ov_df, _ = fetch_market_overview()
                     eth_row = ov_df[ov_df["coin_id"] == "ethereum"]
                     if not eth_row.empty and float(eth_row["current_price"].iloc[0]) > 0:
-                        eth_amt = 9.99 / float(eth_row["current_price"].iloc[0])
+                        eth_price_usd = float(eth_row["current_price"].iloc[0])
+                        eth_amt = 9.99 / eth_price_usd
                         eth_amount_str = f"{eth_amt:.5f} ETH"
                 except Exception:
                     pass
+                min_eth_amt = eth_amt * 0.90
 
                 if pay_method == "Ethereum (ETH)":
                     eth_network = st.selectbox(
@@ -1264,8 +1268,16 @@ def _render_upgrade_page() -> None:
                         help="Send ETH on Ethereum Mainnet and paste your transaction hash below for instant verification.",
                     )
                     if merchant_eth:
+                        rate_line = (
+                            f"1 ETH ≈ `{format_usd(eth_price_usd)}` · "
+                            if eth_price_usd > 0
+                            else ""
+                        )
                         st.info(
-                            f"**Send `{eth_amount_str}` (`$9.99 USD`) on `{eth_network}` to:**"
+                            f"**Amount needed for `$9.99 USD` on `{eth_network}`:** `{eth_amount_str}`\n\n"
+                            f"{rate_line}**Minimum amount that must be transferred:** **`{min_eth_amt:.5f} ETH`** "
+                            f"*(transfers below `{min_eth_amt:.5f} ETH` will be rejected; gas fees are extra)*\n\n"
+                            f"**Send to this address:**"
                         )
                         st.code(merchant_eth, language="text")
                     else:
@@ -1372,25 +1384,25 @@ def _render_post_login_watchlist_prompt(user: dict[str, object]) -> None:
             if len(picked) < 1:
                 st.error(f"Please select at least 1 coin (up to {watch_limit} maximum).")
             else:
-                with st.spinner("Saving watchlist & sending instant Telegram update..."):
-                    updated = update_user_preferences(
-                        str(user["username"]),
-                        {
-                            "watched_coins": picked[:watch_limit],
-                            "spike_threshold_pct": thresh_val,
-                            "auto_alerts_enabled": True,
-                        },
-                    )
-                    if updated:
-                        st.session_state["current_user"] = updated
-                        sent_real, summary_txt = send_instant_watchlist_summary(updated)
-                        st.session_state["last_instant_summary"] = (sent_real, summary_txt)
-                        st.session_state["show_watchlist_prompt"] = False
-                        st.toast(
-                            "Instant spike update sent to Telegram!" if sent_real else "Instant spike update ready below!",
-                            icon="📡",
-                        )
-                        st.rerun()
+                updated = update_user_preferences(
+                    str(user["username"]),
+                    {
+                        "watched_coins": picked[:watch_limit],
+                        "spike_threshold_pct": thresh_val,
+                        "auto_alerts_enabled": True,
+                    },
+                )
+                if updated:
+                    st.session_state["current_user"] = updated
+                    st.session_state["show_watchlist_prompt"] = False
+                    # Send instant Telegram summary asynchronously so the modal closes immediately (<0.1s)
+                    threading.Thread(
+                        target=send_instant_watchlist_summary,
+                        args=(dict(updated),),
+                        daemon=True,
+                    ).start()
+                    st.toast("Watchlist saved! Sending instant Telegram update...", icon="📡")
+                    st.rerun()
         if c_skip.button("Keep Current", key="dialog_keep_curr_btn", use_container_width=True):
             st.session_state["show_watchlist_prompt"] = False
             st.rerun()

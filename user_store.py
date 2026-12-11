@@ -17,6 +17,7 @@ from ai_detector import analyze_market_data, forecast_short_horizon
 from data_fetcher import (
     MAINSTREAM_COINS,
     fetch_coin_history,
+    fetch_market_overview,
     format_usd,
     get_active_catalog,
     sync_custom_coins,
@@ -29,6 +30,8 @@ TELEGRAM_BOT_USERNAME = "@WatcherAI_1722_bot"
 TELEGRAM_BOT_URL = "https://t.me/WatcherAI_1722_bot"
 _DB_LOCK = threading.RLock()
 _ALERT_LOCK = threading.Lock()
+_UI_EVAL_CACHE: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
+_UI_EVAL_TTL_SEC = 60.0
 ALERT_COOLDOWN_SEC = 5400  # 1.5-hour cooldown window per coin (within 1-2h limit)
 ALERT_WINDOW_SEC = 7200    # 2-hour max window per coin
 MAX_ALERTS_PER_WINDOW = 2  # Never exceed 2 alerts per coin in 2 hours
@@ -555,10 +558,25 @@ def evaluate_watched_coin_alerts(user: dict[str, Any]) -> list[dict[str, Any]]:
         return []
 
     threshold = float(user.get("spike_threshold_pct", 3.0))
+    uname = str(user.get("username") or "").strip().lower()
+    cache_key = (uname, tuple(watched), round(threshold, 2), bool(user.get("is_pro")))
+    now_wall = time.time()
+    cached_eval = _UI_EVAL_CACHE.get(cache_key)
+    if cached_eval and (now_wall - cached_eval[0]) < _UI_EVAL_TTL_SEC:
+        return cached_eval[1]
+
+    # Pre-warm market overview once so parallel workers share the snapshot instead of hitting rate limits
+    try:
+        _, ov_src = fetch_market_overview()
+        if not str(ov_src).startswith("Live"):
+            _UI_EVAL_CACHE[cache_key] = (now_wall, [])
+            return []
+    except Exception:
+        pass
+
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     tg_uname = str(user.get("telegram_username", "")).lstrip("@").lower()
     chat_id = user.get("telegram_chat_id") or _load_chat_cache().get(tg_uname)
-    uname = str(user.get("username") or "").strip().lower()
 
     with _ALERT_LOCK:
         db_fresh = _load_db()
@@ -566,6 +584,23 @@ def evaluate_watched_coin_alerts(user: dict[str, Any]) -> list[dict[str, Any]]:
         alert_states = dict(fresh_user.get("last_alert_state") or {})
         now_ts = time.time()
         is_pro = bool(fresh_user.get("is_pro"))
+
+        def _is_coin_eligible(cid: str) -> bool:
+            st_c = alert_states.get(cid)
+            if not st_c:
+                return True
+            last_ts = float(st_c.get("ts") or 0.0)
+            w_start = float(st_c.get("window_start") or last_ts)
+            w_count = int(st_c.get("window_count") or 1)
+            if (now_ts - w_start) < ALERT_WINDOW_SEC or (now_ts - last_ts) < ALERT_COOLDOWN_SEC:
+                if w_count >= MAX_ALERTS_PER_WINDOW:
+                    return False
+            return True
+
+        eligible_coins = [cid for cid in watched if _is_coin_eligible(cid)]
+        if not eligible_coins:
+            _UI_EVAL_CACHE[cache_key] = (now_ts, [])
+            return []
 
         def _check_one(cid: str) -> dict[str, Any] | None:
             try:
@@ -627,8 +662,8 @@ def evaluate_watched_coin_alerts(user: dict[str, Any]) -> list[dict[str, Any]]:
             except Exception:
                 return None
 
-        with ThreadPoolExecutor(max_workers=min(6, len(watched))) as pool:
-            triggered = [res for res in pool.map(_check_one, watched) if res is not None]
+        with ThreadPoolExecutor(max_workers=min(12, len(eligible_coins))) as pool:
+            triggered = [res for res in pool.map(_check_one, eligible_coins) if res is not None]
 
         sent_any = False
         if bot_token and chat_id:
@@ -666,6 +701,7 @@ def evaluate_watched_coin_alerts(user: dict[str, Any]) -> list[dict[str, Any]]:
             if uname:
                 update_user_preferences(uname, {"last_alert_state": alert_states})
 
+        _UI_EVAL_CACHE[cache_key] = (time.time(), triggered)
         return triggered
 
 
@@ -683,9 +719,15 @@ def send_instant_watchlist_summary(user: dict[str, Any]) -> tuple[bool, str]:
     threshold = float(user.get("spike_threshold_pct", 3.0))
     is_pro = bool(user.get("is_pro"))
 
+    # Pre-warm market overview once before spinning up parallel coin checks
+    try:
+        fetch_market_overview()
+    except Exception:
+        pass
+
     def _analyze_one(cid: str) -> str | None:
         try:
-            df, meta = fetch_coin_history(cid, days=14)
+            df, meta = fetch_coin_history(cid, days=7)
             analyzed_df, stats = analyze_market_data(df)
             price = float(meta["current_price"])
             ch24 = float(meta["change_24h"])
@@ -707,7 +749,7 @@ def send_instant_watchlist_summary(user: dict[str, Any]) -> tuple[bool, str]:
         except Exception:
             return None
 
-    with ThreadPoolExecutor(max_workers=min(6, len(watched))) as pool:
+    with ThreadPoolExecutor(max_workers=min(12, len(watched))) as pool:
         coin_lines = [res for res in pool.map(_analyze_one, watched) if res]
 
     lines = [
