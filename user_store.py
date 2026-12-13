@@ -35,6 +35,9 @@ _DB_LOCK = threading.RLock()
 _ALERT_LOCK = threading.Lock()
 _UI_EVAL_CACHE: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
 _UI_EVAL_TTL_SEC = 60.0
+_CLOUD_CACHE_TTL_SEC = 15.0
+_CLOUD_LAST_SYNC_TS = 0.0
+_SYS_CHATS_KEY = "__sys_telegram_chats__"
 ALERT_COOLDOWN_SEC = 5400  # 1.5-hour cooldown window per coin (within 1-2h limit)
 ALERT_WINDOW_SEC = 7200    # 2-hour max window per coin
 MAX_ALERTS_PER_WINDOW = 2  # Never exceed 2 alerts per coin in 2 hours
@@ -225,28 +228,193 @@ def restore_user_from_vault(
         if rehydrated.get("custom_coins"):
             sync_custom_coins(rehydrated["custom_coins"])
         db[uname] = rehydrated
-        _save_db(db)
+        _save_db(db, upsert_usernames=[uname])
         return dict(rehydrated)
 
 
-def _load_db() -> dict[str, dict[str, Any]]:
-    """Load users dictionary safely from local JSON file."""
-    with _DB_LOCK:
-        if not DB_PATH.exists():
-            return {}
+def _get_supabase_creds() -> tuple[str, str]:
+    """Read optional Supabase URL & secret/service_role key from env or Streamlit secrets."""
+    url = str(os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
+    key = str(
+        os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+        or os.getenv("SUPABASE_SECRET_KEY")
+        or os.getenv("SUPABASE_KEY")
+        or ""
+    ).strip()
+    if not url or not key:
         try:
-            data = json.loads(DB_PATH.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            import streamlit as _st
+            url = url or str(_st.secrets.get("SUPABASE_URL", "")).strip().rstrip("/")
+            key = key or str(
+                _st.secrets.get("SUPABASE_SERVICE_ROLE_KEY")
+                or _st.secrets.get("SUPABASE_SECRET_KEY")
+                or _st.secrets.get("SUPABASE_KEY")
+                or ""
+            ).strip()
         except Exception:
+            pass
+    return url, key
+
+
+def _supabase_headers(key: str, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Build headers supporting both modern sb_secret_ keys and legacy service_role JWTs."""
+    headers: dict[str, str] = {
+        "apikey": key,
+        "Content-Type": "application/json",
+        "User-Agent": "CryptoWatcherAI-Server/1.0",
+    }
+    if not key.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {key}"
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def is_supabase_active() -> bool:
+    """Return True when Supabase credentials are configured."""
+    url, key = _get_supabase_creds()
+    return bool(url and key)
+
+
+def _supabase_fetch_all() -> tuple[dict[str, dict[str, Any]], dict[str, int]] | None:
+    """Fetch all persisted user records (and Telegram chat cache) from Supabase PostgREST."""
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return None
+    try:
+        resp = requests.get(
+            f"{url}/rest/v1/cw_users",
+            params={"select": "username,data"},
+            headers=_supabase_headers(key),
+            timeout=8,
+        )
+        if resp.status_code != 200:
+            return None
+        rows = resp.json()
+        if not isinstance(rows, list):
+            return None
+        users: dict[str, dict[str, Any]] = {}
+        chats: dict[str, int] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            uname = str(row.get("username") or "").strip().lower()
+            payload = row.get("data")
+            if not uname or not isinstance(payload, dict):
+                continue
+            if uname == _SYS_CHATS_KEY:
+                raw_chats = payload.get("chats")
+                if isinstance(raw_chats, dict):
+                    for k, v in raw_chats.items():
+                        try:
+                            chats[str(k).lower()] = int(v)
+                        except Exception:
+                            pass
+            elif not uname.startswith("__"):
+                users[uname] = payload
+        return users, chats
+    except Exception:
+        return None
+
+
+def _supabase_upsert_rows(rows: list[tuple[str, dict[str, Any]]]) -> bool:
+    """Upsert one or more user rows cleanly into public.cw_users."""
+    if not rows:
+        return True
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return False
+    try:
+        body = [{"username": str(u).strip().lower(), "data": d} for u, d in rows if u]
+        resp = requests.post(
+            f"{url}/rest/v1/cw_users",
+            params={"on_conflict": "username"},
+            headers=_supabase_headers(key, {"Prefer": "resolution=merge-duplicates,return=minimal"}),
+            json=body,
+            timeout=8,
+        )
+        return 200 <= resp.status_code < 300
+    except Exception:
+        return False
+
+
+def _read_local_db_only() -> dict[str, dict[str, Any]]:
+    """Read local JSON users file without triggering cloud network requests."""
+    if not DB_PATH.exists():
+        return {}
+    try:
+        data = json.loads(DB_PATH.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
             return {}
+        return {
+            str(k).lower(): v
+            for k, v in data.items()
+            if isinstance(v, dict) and not str(k).startswith("__")
+        }
+    except Exception:
+        return {}
 
 
-def _save_db(db: dict[str, dict[str, Any]]) -> None:
-    """Atomically persist users dictionary to local JSON file."""
+def _write_local_db_only(db: dict[str, dict[str, Any]]) -> None:
+    """Atomically write local JSON users file."""
+    clean_db = {
+        str(k).lower(): v
+        for k, v in db.items()
+        if isinstance(v, dict) and not str(k).startswith("__")
+    }
+    tmp_path = DB_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(clean_db, indent=2), encoding="utf-8")
+    os.replace(tmp_path, DB_PATH)
+
+
+def _load_db(force_cloud: bool = False) -> dict[str, dict[str, Any]]:
+    """Load users dictionary from Supabase (if configured) with fast local JSON caching."""
+    global _CLOUD_LAST_SYNC_TS
     with _DB_LOCK:
-        tmp_path = DB_PATH.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(db, indent=2), encoding="utf-8")
-        os.replace(tmp_path, DB_PATH)
+        local_db = _read_local_db_only()
+        now = time.time()
+        should_sync = is_supabase_active() and (
+            force_cloud or not local_db or (now - _CLOUD_LAST_SYNC_TS) >= _CLOUD_CACHE_TTL_SEC
+        )
+        if should_sync:
+            fetched = _supabase_fetch_all()
+            if fetched is not None:
+                remote_users, remote_chats = fetched
+                merged = dict(local_db)
+                merged.update(remote_users)
+                if merged != local_db:
+                    try:
+                        _write_local_db_only(merged)
+                    except Exception:
+                        pass
+                if remote_chats:
+                    local_chats = _read_local_chat_cache_only()
+                    merged_chats = dict(local_chats)
+                    merged_chats.update(remote_chats)
+                    if merged_chats != local_chats:
+                        try:
+                            CHATS_CACHE_PATH.write_text(json.dumps(merged_chats, indent=2), encoding="utf-8")
+                        except Exception:
+                            pass
+                _CLOUD_LAST_SYNC_TS = now
+                return merged
+        return local_db
+
+
+def _save_db(db: dict[str, dict[str, Any]], upsert_usernames: list[str] | None = None) -> None:
+    """Atomically persist users dictionary locally and upsert changed rows to Supabase."""
+    global _CLOUD_LAST_SYNC_TS
+    with _DB_LOCK:
+        _write_local_db_only(db)
+        if is_supabase_active():
+            targets = upsert_usernames if upsert_usernames is not None else list(db.keys())
+            rows = [
+                (str(u).strip().lower(), dict(db[u]))
+                for u in targets
+                if u in db and not str(u).startswith("__")
+            ]
+            if _supabase_upsert_rows(rows):
+                _CLOUD_LAST_SYNC_TS = time.time()
 
 
 def normalize_telegram_handle(handle: str) -> str:
@@ -275,7 +443,7 @@ def validate_credentials_before_otp(
     if len(tg_handle) < 3:
         return False, "Please enter your Telegram username (e.g., @alex_crypto)."
 
-    db = _load_db()
+    db = _load_db(force_cloud=True)
     if uname not in db and vault_tokens:
         restored = restore_user_from_vault(username, pin, telegram_username, vault_tokens)
         if restored:
@@ -298,8 +466,8 @@ def validate_credentials_before_otp(
     return True, tg_handle
 
 
-def _load_chat_cache() -> dict[str, int]:
-    """Load saved Telegram username -> chat_id mappings."""
+def _read_local_chat_cache_only() -> dict[str, int]:
+    """Read local Telegram username -> chat_id JSON cache without cloud side-effects."""
     if not CHATS_CACHE_PATH.exists():
         return {}
     try:
@@ -309,12 +477,23 @@ def _load_chat_cache() -> dict[str, int]:
         return {}
 
 
+def _load_chat_cache() -> dict[str, int]:
+    """Load saved Telegram username -> chat_id mappings (with Supabase warm-up if needed)."""
+    local_chats = _read_local_chat_cache_only()
+    if not local_chats and is_supabase_active():
+        _load_db(force_cloud=True)
+        local_chats = _read_local_chat_cache_only()
+    return local_chats
+
+
 def _save_chat_cache(cache: dict[str, int]) -> None:
-    """Persist discovered Telegram chat_ids so logins keep working after 24h getUpdates expiry."""
+    """Persist discovered Telegram chat_ids locally and to Supabase so logins survive restarts."""
     try:
         CHATS_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
     except Exception:
         pass
+    if is_supabase_active() and cache:
+        _supabase_upsert_rows([(_SYS_CHATS_KEY, {"chats": cache})])
 
 
 def generate_and_send_telegram_code(telegram_username: str) -> dict[str, Any]:
@@ -491,6 +670,9 @@ def sign_in_or_register(
     if len(tg_handle) < 3:
         return False, "Please enter your Telegram username (e.g. @alex_crypto).", None
 
+    if is_supabase_active():
+        _load_db(force_cloud=True)
+
     if vault_tokens:
         restore_user_from_vault(username, pin, telegram_username, vault_tokens)
 
@@ -514,7 +696,7 @@ def sign_in_or_register(
             user["last_login_ts"] = time.time()
             user["session_token"] = issue_signed_session_token(user)
             db[uname] = user
-            _save_db(db)
+            _save_db(db, upsert_usernames=[uname])
             return True, f"Welcome back, {user['display_name']}!", dict(user)
 
         new_user = {
@@ -537,12 +719,12 @@ def sign_in_or_register(
         }
         new_user["session_token"] = issue_signed_session_token(new_user)
         db[uname] = new_user
-        _save_db(db)
+        _save_db(db, upsert_usernames=[uname])
         return True, f"Account created for {new_user['display_name']} ({tg_handle})!", dict(new_user)
 
 
 def get_user_by_session_token(token: str) -> dict[str, Any] | None:
-    """Restore a signed-in user from a URL/cookie token, even after container restarts."""
+    """Restore a signed-in user from a URL/cookie token, checking Supabase & restarts."""
     cleaned = str(token or "").strip()
     if not cleaned:
         return None
@@ -552,13 +734,15 @@ def get_user_by_session_token(token: str) -> dict[str, Any] | None:
             if user.get("session_token") == cleaned:
                 return dict(user)
 
-        # Fallback: verify HMAC-signed token so container restarts never log users out
+        # Fallback: verify HMAC-signed token & sync from Supabase so cross-device logins/restarts work
         claims = _verify_signed_session_token(cleaned)
         if not claims:
             return None
         uname = str(claims.get("u") or "").strip().lower()
         if not uname:
             return None
+        if uname not in db and is_supabase_active():
+            db = _load_db(force_cloud=True)
         if uname in db:
             # Respect explicit Sign Out (empty session_token in active DB)
             if not str(db[uname].get("session_token") or "").strip():
@@ -588,7 +772,7 @@ def get_user_by_session_token(token: str) -> dict[str, Any] | None:
         if rehydrated.get("custom_coins"):
             sync_custom_coins(rehydrated["custom_coins"])
         db[uname] = rehydrated
-        _save_db(db)
+        _save_db(db, upsert_usernames=[uname])
         return dict(rehydrated)
 
 
@@ -631,13 +815,15 @@ def update_user_preferences(username: str, updates: dict[str, Any]) -> dict[str,
         return None
     with _DB_LOCK:
         db = _load_db()
+        if uname not in db and is_supabase_active():
+            db = _load_db(force_cloud=True)
         if uname not in db:
             return None
         db[uname].update(updates)
         if "session_token" not in updates and str(db[uname].get("session_token") or "").strip():
             if any(k in _TOKEN_SYNC_KEYS for k in updates):
                 db[uname]["session_token"] = issue_signed_session_token(db[uname])
-        _save_db(db)
+        _save_db(db, upsert_usernames=[uname])
         return dict(db[uname])
 
 
@@ -656,6 +842,8 @@ def add_custom_coin_to_user(
         return None
     with _DB_LOCK:
         db = _load_db()
+        if uname not in db and is_supabase_active():
+            db = _load_db(force_cloud=True)
         if uname not in db:
             return None
         custom = dict(db[uname].get("custom_coins") or {})
@@ -664,7 +852,7 @@ def add_custom_coin_to_user(
         db[uname]["custom_coins"] = custom
         if str(db[uname].get("session_token") or "").strip():
             db[uname]["session_token"] = issue_signed_session_token(db[uname])
-        _save_db(db)
+        _save_db(db, upsert_usernames=[uname])
         sync_custom_coins(custom)
         return dict(db[uname])
 
@@ -674,6 +862,8 @@ def remove_custom_coin_from_user(username: str, coin_id: str) -> dict[str, Any] 
     uname = username.strip().lower()
     with _DB_LOCK:
         db = _load_db()
+        if uname not in db and is_supabase_active():
+            db = _load_db(force_cloud=True)
         if uname not in db:
             return None
         custom = dict(db[uname].get("custom_coins") or {})
@@ -683,7 +873,7 @@ def remove_custom_coin_from_user(username: str, coin_id: str) -> dict[str, Any] 
         db[uname]["watched_coins"] = watched or ["bitcoin"]
         if str(db[uname].get("session_token") or "").strip():
             db[uname]["session_token"] = issue_signed_session_token(db[uname])
-        _save_db(db)
+        _save_db(db, upsert_usernames=[uname])
         return dict(db[uname])
 
 
@@ -692,7 +882,7 @@ def is_payment_ref_used(payment_ref: str) -> bool:
     target = payment_ref.strip().lower()
     if not target:
         return False
-    db = _load_db()
+    db = _load_db(force_cloud=True)
     for user in db.values():
         if str(user.get("payment_ref", "")).strip().lower() == target:
             return True
