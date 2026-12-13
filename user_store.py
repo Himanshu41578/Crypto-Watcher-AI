@@ -95,9 +95,43 @@ def _get_signing_key() -> bytes:
     return hashlib.sha256(seed.encode("utf-8")).digest()
 
 
-def issue_signed_session_token(user: dict[str, Any]) -> str:
-    """Create a tamper-proof HMAC-signed session token carrying full profile/Pro state."""
-    payload = {
+def _issue_signed_token(prefix: str, payload: dict[str, Any]) -> str:
+    """Create a compact HMAC-SHA256 signed token with the given prefix."""
+    raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    compressed = zlib.compress(raw_json, level=9)
+    body_b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    sig = hmac.new(_get_signing_key(), f"{prefix}{body_b64}".encode("ascii"), hashlib.sha256).digest()[:24]
+    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{prefix}{body_b64}.{sig_b64}"
+
+
+def _verify_signed_token(token: str, prefix: str) -> dict[str, Any] | None:
+    """Verify and decode a <prefix><payload>.<sig> signed token; returns None if invalid."""
+    if not token or not token.startswith(prefix):
+        return None
+    rest = token[len(prefix) :]
+    parts = rest.split(".")
+    if len(parts) != 2:
+        return None
+    body_b64, sig_b64 = parts
+    try:
+        expected_sig = hmac.new(_get_signing_key(), f"{prefix}{body_b64}".encode("ascii"), hashlib.sha256).digest()[:24]
+        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(sig_b64, expected_b64):
+            return None
+        padded = body_b64 + "=" * (-len(body_b64) % 4)
+        compressed = base64.urlsafe_b64decode(padded.encode("ascii"))
+        data = json.loads(zlib.decompress(compressed).decode("utf-8"))
+        if not isinstance(data, dict) or not data.get("u"):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _base_user_claims(user: dict[str, Any]) -> dict[str, Any]:
+    """Extract portable profile/Pro/custom-coin claims for signed tokens."""
+    return {
         "u": str(user.get("username") or "").strip().lower(),
         "dn": str(user.get("display_name") or user.get("username") or "User"),
         "tg": str(user.get("telegram_username") or ""),
@@ -113,35 +147,86 @@ def issue_signed_session_token(user: dict[str, Any]) -> str:
         "pr": str(user.get("payment_ref") or ""),
         "lt": float(user.get("last_login_ts") or time.time()),
     }
-    raw_json = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    compressed = zlib.compress(raw_json, level=9)
-    body_b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
-    sig = hmac.new(_get_signing_key(), body_b64.encode("ascii"), hashlib.sha256).digest()[:24]
-    sig_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
-    return f"cw1.{body_b64}.{sig_b64}"
+
+
+def issue_signed_session_token(user: dict[str, Any]) -> str:
+    """Create a tamper-proof HMAC-signed session token carrying full profile/Pro state."""
+    return _issue_signed_token("cw1.", _base_user_claims(user))
+
+
+def issue_account_vault_token(user: dict[str, Any], existing_vault_token: str = "") -> str:
+    """Create a browser-local signed account vault token (survives Sign Out + server wipes)."""
+    claims = _base_user_claims(user)
+    pin_hash = str(user.get("pin_hash") or "").strip()
+    if not pin_hash and existing_vault_token:
+        prev = _verify_signed_token(existing_vault_token, "cwv1.")
+        if prev and str(prev.get("u") or "").strip().lower() == claims["u"]:
+            pin_hash = str(prev.get("ph") or "").strip()
+    claims["ph"] = pin_hash
+    return _issue_signed_token("cwv1.", claims)
 
 
 def _verify_signed_session_token(token: str) -> dict[str, Any] | None:
-    """Verify and decode a cw1.<payload>.<sig> signed token; returns None if invalid or tampered."""
-    if not token or not token.startswith("cw1."):
+    """Verify and decode a cw1.<payload>.<sig> signed session token."""
+    return _verify_signed_token(token, "cw1.")
+
+
+def restore_user_from_vault(
+    username: str,
+    pin: str,
+    telegram_username: str,
+    vault_tokens: dict[str, str] | None,
+) -> dict[str, Any] | None:
+    """Restore an account + Pro/custom-coin data from a verified browser vault if server DB was wiped."""
+    if not vault_tokens or not isinstance(vault_tokens, dict):
         return None
-    parts = token.split(".")
-    if len(parts) != 3:
+    uname = username.strip().lower()
+    raw_tok = str(vault_tokens.get(uname) or "").strip()
+    if not raw_tok:
         return None
-    _, body_b64, sig_b64 = parts
-    try:
-        expected_sig = hmac.new(_get_signing_key(), body_b64.encode("ascii"), hashlib.sha256).digest()[:24]
-        expected_b64 = base64.urlsafe_b64encode(expected_sig).decode("ascii").rstrip("=")
-        if not hmac.compare_digest(sig_b64, expected_b64):
+    claims = _verify_signed_token(raw_tok, "cwv1.")
+    if not claims or str(claims.get("u") or "").strip().lower() != uname:
+        return None
+
+    pin_hash = _hash_pin(pin.strip())
+    saved_ph = str(claims.get("ph") or "")
+    tg_handle = normalize_telegram_handle(telegram_username)
+    if saved_ph:
+        if saved_ph != pin_hash:
             return None
-        padded = body_b64 + "=" * (-len(body_b64) % 4)
-        compressed = base64.urlsafe_b64decode(padded.encode("ascii"))
-        data = json.loads(zlib.decompress(compressed).decode("utf-8"))
-        if not isinstance(data, dict) or not data.get("u"):
+    else:
+        if normalize_telegram_handle(str(claims.get("tg") or "")) != tg_handle:
             return None
-        return data
-    except Exception:
-        return None
+
+    with _DB_LOCK:
+        db = _load_db()
+        if uname in db:
+            return dict(db[uname])
+        rehydrated: dict[str, Any] = {
+            "username": uname,
+            "display_name": str(claims.get("dn") or username.strip() or uname),
+            "pin_hash": pin_hash,
+            "telegram_username": str(claims.get("tg") or tg_handle),
+            "telegram_chat_id": claims.get("cid"),
+            "session_token": "",
+            "last_login_ts": float(claims.get("lt") or time.time()),
+            "watched_coins": list(claims.get("wc") or ["bitcoin", "solana"])[:PRO_WATCH_LIMIT],
+            "custom_coins": dict(claims.get("cc") or {}),
+            "spike_threshold_pct": float(claims.get("th", 3.0)),
+            "auto_alerts_enabled": bool(claims.get("ae", True)),
+            "is_pro": bool(claims.get("pro", False)),
+            "telegram_verified": True,
+            "last_alert_ts": {},
+            "profile_anim": str(claims.get("pa") or "aurora_halo"),
+            "profile_bio": str(claims.get("pb") or "Crypto Showcase Explorer"),
+            "payment_method": str(claims.get("pm") or ""),
+            "payment_ref": str(claims.get("pr") or ""),
+        }
+        if rehydrated.get("custom_coins"):
+            sync_custom_coins(rehydrated["custom_coins"])
+        db[uname] = rehydrated
+        _save_db(db)
+        return dict(rehydrated)
 
 
 def _load_db() -> dict[str, dict[str, Any]]:
@@ -177,6 +262,7 @@ def validate_credentials_before_otp(
     pin: str,
     telegram_username: str,
     is_signup: bool,
+    vault_tokens: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
     """Validate username, PIN, and Telegram handle before sending a login OTP code."""
     uname = username.strip().lower()
@@ -190,6 +276,10 @@ def validate_credentials_before_otp(
         return False, "Please enter your Telegram username (e.g., @alex_crypto)."
 
     db = _load_db()
+    if uname not in db and vault_tokens:
+        restored = restore_user_from_vault(username, pin, telegram_username, vault_tokens)
+        if restored:
+            db = _load_db()
     pin_hash = _hash_pin(pin.strip())
 
     if uname in db:
@@ -388,6 +478,7 @@ def sign_in_or_register(
     pin: str,
     telegram_username: str,
     chat_id: Any = None,
+    vault_tokens: dict[str, str] | None = None,
 ) -> tuple[bool, str, dict[str, Any] | None]:
     """Sign in an existing showcase user or create a new account automatically."""
     uname = username.strip().lower()
@@ -399,6 +490,9 @@ def sign_in_or_register(
     tg_handle = normalize_telegram_handle(telegram_username)
     if len(tg_handle) < 3:
         return False, "Please enter your Telegram username (e.g. @alex_crypto).", None
+
+    if vault_tokens:
+        restore_user_from_vault(username, pin, telegram_username, vault_tokens)
 
     with _DB_LOCK:
         db = _load_db()

@@ -96,6 +96,7 @@ from user_store import (
     get_user_by_session_token,
     get_user_watch_limit,
     is_payment_ref_used,
+    issue_account_vault_token,
     issue_signed_session_token,
     remove_custom_coin_from_user,
     save_active_local_session,
@@ -738,6 +739,29 @@ _SESSION_BRIDGE_HTML = """<!DOCTYPE html>
     return (tok || "").trim();
   }
 
+  function readVaults() {
+    var raw = "";
+    try { raw = window.localStorage.getItem("cw_account_vaults") || ""; } catch (e) {}
+    if (!raw) {
+      try { raw = window.parent.localStorage.getItem("cw_account_vaults") || ""; } catch (e) {}
+    }
+    try {
+      var parsed = raw ? JSON.parse(raw) : {};
+      return (parsed && typeof parsed === "object") ? parsed : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function writeVault(uname, vtok) {
+    if (!uname || !vtok) return;
+    var map = readVaults();
+    map[String(uname).toLowerCase()] = String(vtok);
+    var jsonStr = JSON.stringify(map);
+    try { window.localStorage.setItem("cw_account_vaults", jsonStr); } catch (e) {}
+    try { window.parent.localStorage.setItem("cw_account_vaults", jsonStr); } catch (e) {}
+  }
+
   function writeToken(tok) {
     var attrs = "; path=/; max-age=2592000; SameSite=Lax" + (window.location.protocol === "https:" ? "; Secure" : "");
     var encoded = encodeURIComponent(tok);
@@ -751,13 +775,15 @@ _SESSION_BRIDGE_HTML = """<!DOCTYPE html>
     var expired = "; path=/; max-age=0; SameSite=Lax" + (window.location.protocol === "https:" ? "; Secure" : "");
     try { window.localStorage.removeItem("cw_session"); } catch (e) {}
     try { window.sessionStorage.removeItem("cw_bridge_sent"); } catch (e) {}
+    try { window.sessionStorage.removeItem("cw_vaults_sent"); } catch (e) {}
     try { document.cookie = "cw_session=" + expired; } catch (e) {}
     try { window.parent.localStorage.removeItem("cw_session"); } catch (e) {}
     try { window.parent.sessionStorage.removeItem("cw_bridge_sent"); } catch (e) {}
+    try { window.parent.sessionStorage.removeItem("cw_vaults_sent"); } catch (e) {}
     try { window.parent.document.cookie = "cw_session=" + expired; } catch (e) {}
   }
 
-  var lastEmitted = "";
+  var lastEmittedKey = "";
   window.addEventListener("message", function(event) {
     if (!event.data || event.data.type !== "streamlit:render") return;
     var args = event.data.args || {};
@@ -765,27 +791,51 @@ _SESSION_BRIDGE_HTML = """<!DOCTYPE html>
 
     if (action === "clear") {
       clearToken();
-      lastEmitted = "";
+      lastEmittedKey = "";
       sendMsg("streamlit:setFrameHeight", { height: 0 });
       return;
     }
 
-    if (action === "save" && args.token) {
-      writeToken(String(args.token));
+    if (action === "save") {
+      if (args.token) writeToken(String(args.token));
+      if (args.vault_user && args.vault_token) {
+        writeVault(String(args.vault_user), String(args.vault_token));
+      }
       try { window.sessionStorage.removeItem("cw_bridge_sent"); } catch (e) {}
-      lastEmitted = String(args.token);
+      lastEmittedKey = String(args.token || "");
+      var savedVaults = readVaults();
+      var savedVaultsStr = JSON.stringify(savedVaults);
+      var sentV = "";
+      try { sentV = window.sessionStorage.getItem("cw_vaults_sent") || ""; } catch (e) {}
+      if (Object.keys(savedVaults).length > 0 && savedVaultsStr !== sentV) {
+        try { window.sessionStorage.setItem("cw_vaults_sent", savedVaultsStr); } catch (e) {}
+        sendMsg("streamlit:setComponentValue", { value: { token: "", vaults: savedVaults }, dataType: "json" });
+      }
       sendMsg("streamlit:setFrameHeight", { height: 0 });
       return;
     }
 
     if (action === "read") {
       var saved = readToken();
-      var alreadySent = "";
-      try { alreadySent = window.sessionStorage.getItem("cw_bridge_sent") || ""; } catch (e) {}
-      if (saved && saved !== lastEmitted && saved !== alreadySent) {
-        lastEmitted = saved;
-        try { window.sessionStorage.setItem("cw_bridge_sent", saved); } catch (e) {}
-        sendMsg("streamlit:setComponentValue", { value: { token: saved }, dataType: "json" });
+      var vaults = readVaults();
+      var vaultsStr = JSON.stringify(vaults);
+      var hasVaults = Object.keys(vaults).length > 0;
+      var emitKey = saved + "|" + vaultsStr;
+      var sentTok = "";
+      var sentVaults = "";
+      try {
+        sentTok = window.sessionStorage.getItem("cw_bridge_sent") || "";
+        sentVaults = window.sessionStorage.getItem("cw_vaults_sent") || "";
+      } catch (e) {}
+      var needTok = Boolean(saved && saved !== sentTok);
+      var needVaults = Boolean(hasVaults && vaultsStr !== sentVaults);
+      if ((needTok || needVaults) && emitKey !== lastEmittedKey) {
+        lastEmittedKey = emitKey;
+        try {
+          if (saved) window.sessionStorage.setItem("cw_bridge_sent", saved);
+          if (hasVaults) window.sessionStorage.setItem("cw_vaults_sent", vaultsStr);
+        } catch (e) {}
+        sendMsg("streamlit:setComponentValue", { value: { token: saved, vaults: vaults }, dataType: "json" });
       }
       sendMsg("streamlit:setFrameHeight", { height: 0 });
     }
@@ -819,21 +869,46 @@ def _get_session_bridge_component():
     return None
 
 
-def _run_session_bridge(action: str, token: str = "") -> str:
-    """Invoke the same-origin session bridge and return any restored browser token."""
+def _run_session_bridge(
+    action: str,
+    token: str = "",
+    vault_user: str = "",
+    vault_token: str = "",
+) -> str:
+    """Invoke the same-origin session bridge, cache account vaults, and return any restored token."""
     bridge = _get_session_bridge_component()
     if bridge is None:
         return ""
     with st.container(key="cw_bridge_slot"):
-        val = bridge(action=action, token=token, key="cw_session_bridge", default=None)
+        val = bridge(
+            action=action,
+            token=token,
+            vault_user=vault_user,
+            vault_token=vault_token,
+            key="cw_session_bridge",
+            default=None,
+        )
     if isinstance(val, dict):
+        vaults = val.get("vaults")
+        if isinstance(vaults, dict) and vaults:
+            merged = dict(st.session_state.get("cw_vault_map") or {})
+            for k, v in vaults.items():
+                if k and v:
+                    merged[str(k).lower()] = str(v)
+            st.session_state["cw_vault_map"] = merged
         return str(val.get("token") or "").strip()
     return ""
 
 
 def _perform_sign_out(user: dict[str, object] | None) -> None:
-    """Clear active user session cleanly across DB, local session file, URL, browser storage, and UI state."""
+    """Clear active user session cleanly while keeping signed account vault intact for re-login."""
     if user and user.get("username"):
+        # Snapshot vault before clearing session so Sign In restores full Pro/custom data even after server wipes
+        vmap = dict(st.session_state.get("cw_vault_map") or {})
+        uname_out = str(user["username"]).strip().lower()
+        existing_vtok = str(vmap.get(uname_out) or "")
+        vmap[uname_out] = issue_account_vault_token(user, existing_vault_token=existing_vtok)
+        st.session_state["cw_vault_map"] = vmap
         sign_out_user(str(user["username"]))
     st.session_state["current_user"] = None
     for k in (
@@ -930,7 +1005,11 @@ def _render_auth_page() -> None:
                             st.error("Please agree to the Terms of Service and Risk Disclosures to continue.")
                         else:
                             ok_cred, cred_msg = validate_credentials_before_otp(
-                                u_name, u_pin, u_tg, is_signup=is_signup
+                                u_name,
+                                u_pin,
+                                u_tg,
+                                is_signup=is_signup,
+                                vault_tokens=st.session_state.get("cw_vault_map"),
                             )
                             if not ok_cred:
                                 st.error(cred_msg)
@@ -995,6 +1074,7 @@ def _render_auth_page() -> None:
                                 pending_otp["pin"],
                                 pending_otp["telegram_username"],
                                 chat_id=pending_otp.get("chat_id"),
+                                vault_tokens=st.session_state.get("cw_vault_map"),
                             )
                             if ok and loaded_user:
                                 st.session_state.pop("pending_otp", None)
@@ -1757,11 +1837,27 @@ def main() -> None:
         if tok_now and st.query_params.get("session") != tok_now:
             st.query_params["session"] = tok_now
 
-    # Bidirectional same-origin bridge keeps cookie + localStorage synced across tab closes & 6h+ cloud sleeps
+    # Bidirectional same-origin bridge keeps session + account vault synced across Sign Out & cloud restarts
     if clear_browser_session:
         _run_session_bridge("clear")
     elif st.session_state.get("current_user"):
-        _run_session_bridge("save", str(st.session_state["current_user"].get("session_token") or ""))
+        cu = st.session_state["current_user"]
+        uname_cu = str(cu.get("username") or "").strip().lower()
+        vmap = dict(st.session_state.get("cw_vault_map") or {})
+        existing_vtok = str(vmap.get(uname_cu) or "")
+        vtok = ""
+        # Avoid overwriting an unseen browser vault before pin_hash/vaults sync on cloud rehydration
+        if uname_cu and (str(cu.get("pin_hash") or "").strip() or existing_vtok):
+            vtok = issue_account_vault_token(cu, existing_vault_token=existing_vtok)
+            if vtok:
+                vmap[uname_cu] = vtok
+                st.session_state["cw_vault_map"] = vmap
+        _run_session_bridge(
+            "save",
+            token=str(cu.get("session_token") or ""),
+            vault_user=uname_cu if vtok else "",
+            vault_token=vtok,
+        )
     else:
         bridge_tok = _run_session_bridge("read")
         rejected_tok = st.session_state.get("cw_rejected_bridge_tok")
